@@ -21,8 +21,9 @@ xcuserdata/
 .swiftpm/
 .build/
 
-# --- Notarization artifacts --------------------------------------------------
+# --- Notarization / distribution artifacts -----------------------------------
 *.zip
+*.dmg
 Grabby-notarized/
 notarize.env
 
