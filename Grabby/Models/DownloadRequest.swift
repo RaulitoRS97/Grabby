@@ -1,0 +1,139 @@
+//
+//  DownloadRequest.swift
+//  Grabby
+//
+//  The user's choices for one download, plus the pure yt-dlp format-selection logic (ADR-0004).
+//  `nonisolated` + `Sendable`: built on the main actor, consumed by the YTDLPService actor.
+//  The full argv is assembled in YTDLPService.buildDownloadArguments (Phase 2); this type owns only
+//  the format-selection fragments so the QuickTime-vs-resolution trade-off lives in one place.
+//
+
+import Foundation
+
+nonisolated struct DownloadRequest: Sendable, Hashable {
+    var url: String
+    var kind: DownloadKind
+    /// Max video height. Ignored for `.audio`.
+    var quality: VideoQuality
+    /// ADR-0004 toggle: when false, restrict to H.264 (`avc1`) for QuickTime compatibility; when
+    /// true, allow AV1/VP9 so 1440p/2160p are reachable (may not play in QuickTime).
+    var allowAV1VP9: Bool
+    /// Audio bitrate (kbps) for lossy audio formats. Ignored for `.video` and lossless formats.
+    var audioBitrateKbps: Int
+    /// Audio container/codec when `kind == .audio`.
+    var audioFormat: AudioFormat
+    /// Merge container when `kind == .video`.
+    var videoContainer: VideoContainer
+    var destinationDirectory: URL
+    /// Output filename layout (the "plantilla de nombre" setting).
+    var filenameScheme: FilenameScheme
+    /// Embed the video thumbnail as cover art (album art for MP3, poster for MP4).
+    var embedThumbnail: Bool
+    /// Embed title/artist/date metadata and chapter markers into the file.
+    var embedMetadata: Bool
+    /// Download and embed subtitles (video only).
+    var downloadSubtitles: Bool
+    /// Subtitle language code (e.g. "en", "es"). Used only when `downloadSubtitles` is on.
+    var subtitleLanguage: String
+    /// When set, the embedded `album` tag is forced to this literal (the playlist/channel name). Grabby
+    /// downloads each list entry as a standalone video, so yt-dlp has no `%(playlist_title)s` to read —
+    /// we inject the title we already know (ADR-0020). nil for standalone downloads.
+    var albumOverride: String?
+
+    init(
+        url: String,
+        kind: DownloadKind = .video,
+        quality: VideoQuality = .default,
+        allowAV1VP9: Bool = false,
+        audioBitrateKbps: Int = Constants.defaultAudioBitrateKbps,
+        audioFormat: AudioFormat = .mp3,
+        videoContainer: VideoContainer = .mp4,
+        destinationDirectory: URL,
+        filenameScheme: FilenameScheme = .titleAndId,
+        embedThumbnail: Bool = true,
+        embedMetadata: Bool = true,
+        downloadSubtitles: Bool = false,
+        subtitleLanguage: String = "en",
+        albumOverride: String? = nil
+    ) {
+        self.url = url
+        self.kind = kind
+        self.quality = quality
+        self.allowAV1VP9 = allowAV1VP9
+        self.audioBitrateKbps = audioBitrateKbps
+        self.audioFormat = audioFormat
+        self.videoContainer = videoContainer
+        self.destinationDirectory = destinationDirectory
+        self.filenameScheme = filenameScheme
+        self.embedThumbnail = embedThumbnail
+        self.embedMetadata = embedMetadata
+        self.downloadSubtitles = downloadSubtitles
+        self.subtitleLanguage = subtitleLanguage
+        self.albumOverride = albumOverride
+    }
+}
+
+nonisolated extension DownloadRequest {
+
+    /// yt-dlp `-f` format selector.
+    ///
+    /// Video (ADR-0004):
+    ///  - compat (H.264): best avc1 video at/below the height + best m4a audio, muxed; fall back to
+    ///    a muxed avc1 stream, then any stream at the height, then anything.
+    ///  - allow AV1/VP9: best video at/below the height + best audio; no codec restriction.
+    /// Audio (ADR-0014): prefer YouTube's NATIVE stream for the chosen codec so yt-dlp COPIES it
+    /// instead of re-encoding — Opus → the opus stream, M4A → the AAC stream (itag 140). Each ends in
+    /// `/ba/b` so a rare video lacking the native codec still downloads. MP3/FLAC/WAV take best audio
+    /// (re-encoded/wrapped by the post-processing flags).
+    var formatSelector: String {
+        switch kind {
+        case .audio:
+            switch audioFormat {
+            case .opus:
+                return "ba[acodec=opus]/ba/b"
+            case .m4a:
+                return "ba[ext=m4a]/ba[acodec~='^(aac|mp4a)']/140/ba/b"
+            case .mp3, .flac, .wav:
+                return "ba/b"
+            }
+        case .video:
+            let h = quality.maxHeight
+            if allowAV1VP9 {
+                return "bv*[height<=\(h)]+ba/b[height<=\(h)]/b"
+            } else {
+                return "bv*[vcodec^=avc1][height<=\(h)]+ba[ext=m4a]/"
+                     + "b[vcodec^=avc1][height<=\(h)]/b[height<=\(h)]/b"
+            }
+        }
+    }
+
+    /// yt-dlp `-S` sort order. `nil` for audio (the selector already picks best audio).
+    /// For compat video, `vcodec:h264` makes the sorter prefer avc1 over av01/vp9 among ties.
+    var sortOrder: String? {
+        switch kind {
+        case .audio:
+            return nil
+        case .video:
+            return allowAV1VP9 ? "res,fps,vcodec,hdr,acodec" : "vcodec:h264,res,acodec:m4a"
+        }
+    }
+
+    /// Post-processing / output flags specific to the kind: MP3 extraction for audio, container
+    /// merge for video. Returned as discrete argv elements (never a shell string — invariant I1).
+    var postProcessingArguments: [String] {
+        switch kind {
+        case .audio:
+            var args = ["-x", "--audio-format", audioFormat.rawValue]
+            // Only a real lossy re-encode (MP3) honors a target bitrate. Opus/M4A copy the native
+            // stream (yt-dlp ignores --audio-quality on a stream copy) and FLAC/WAV are lossless. For
+            // M4A's rare opus→AAC fallback we deliberately let yt-dlp use its default bitrate instead
+            // of detecting the chosen path at runtime (ADR-0014).
+            if audioFormat.appliesBitrate {
+                args += ["--audio-quality", "\(audioBitrateKbps)K"]
+            }
+            return args
+        case .video:
+            return ["--merge-output-format", videoContainer.rawValue]
+        }
+    }
+}

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Applied to the JIT helpers (yt-dlp, deno) by Scripts/sign-helpers.sh and notarize.sh.
+	     Under Hardened Runtime each child process is governed by ITS OWN signature, so these must
+	     live on the helper's signature — not just the app's. See docs/adr/0003. -->
+
+	<!-- deno's V8 JIT writes+executes memory pages. -->
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+
+	<!-- yt-dlp_macos (PyInstaller) loads its bundled Python, signed by a different Team ID. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

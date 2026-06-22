@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🌍 Help translate Grabby
+    url: https://github.com/RaulitoRS97/Grabby/blob/main/.github/CONTRIBUTING.md
+    about: Native-speaker review of the French / German / Portuguese / Italian strings is very welcome.

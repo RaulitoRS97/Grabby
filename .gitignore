@@ -1,0 +1,37 @@
+# --- Vendored binaries (large, regenerable) ---------------------------------
+# yt-dlp / ffmpeg / deno are fetched by ./fetch-binaries.sh (~150 MB). Do not commit.
+Vendor/
+
+# --- macOS -------------------------------------------------------------------
+.DS_Store
+
+# --- Xcode -------------------------------------------------------------------
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# --- Swift Package Manager ---------------------------------------------------
+.swiftpm/
+.build/
+
+# --- Notarization artifacts --------------------------------------------------
+*.zip
+Grabby-notarized/
+notarize.env
+
+# --- Coverage artifacts ------------------------------------------------------
+*.profraw
+*.profdata
+
+# --- Internal (not for the public repo) --------------------------------------
+Grabby-ClaudeCode-Prompt.md
+.claude/
+PENDIENTE-publicar.txt
+coderreview.md

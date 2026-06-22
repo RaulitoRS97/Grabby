@@ -1,0 +1,101 @@
+//
+//  GrabbyApp.swift
+//  Grabby
+//
+//  App entry point. Owns the SwiftData ModelContainer, the DownloadManager and Preferences (shared
+//  via the environment), and kills any live child processes on quit (invariant I3).
+//
+
+import SwiftUI
+import SwiftData
+import AppKit
+import Combine
+
+/// Terminates child processes when the app quits (invariant I3) — they would otherwise be reparented
+/// to launchd and keep running.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        ChildProcessRegistry.shared.terminateAll()
+        // Reset the Dock tile deterministically: quitting mid-batch otherwise leaves the progress bar/
+        // badge on the icon through teardown, since SummaryFooter.onDisappear only clears it when idle
+        // (coderreview #21).
+        DockProgress.update(fraction: nil, pending: 0)
+    }
+}
+
+@main
+struct GrabbyApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    private let modelContainer: ModelContainer
+    @State private var preferences: Preferences
+    @State private var downloadManager: DownloadManager
+    @State private var updateChecker = YTDLPUpdateChecker()
+
+    init() {
+        let container: ModelContainer
+        do {
+            container = try ModelContainer(for: DownloadJob.self)
+        } catch {
+            fatalError("Failed to create the SwiftData ModelContainer: \(error)")
+        }
+        modelContainer = container
+
+        let prefs = Preferences()
+        _preferences = State(initialValue: prefs)
+        _downloadManager = State(initialValue: DownloadManager(
+            modelContext: container.mainContext,
+            service: YTDLPService(),
+            notifier: UserNotificationNotifier(),
+            concurrencyLimit: prefs.concurrencyLimit,
+            paused: prefs.isPaused))
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(downloadManager)
+                .environment(preferences)
+                .environment(updateChecker)
+                .task {
+                    await UserNotificationNotifier.requestAuthorization()
+                    // Install global args BEFORE resuming jobs so resumed downloads use them.
+                    await downloadManager.applyGlobalArguments(YTDLPGlobalOptions.arguments(
+                        rateLimitKBps: preferences.rateLimitKBps,
+                        removeSponsorSegments: preferences.removeSponsorSegments))
+                    downloadManager.resumeInterruptedJobs()
+                    // Watch the download folders so a file deleted/moved in Finder updates the library
+                    // live; the initial scan also catches deletions made while Grabby was closed (ADR-0019).
+                    downloadManager.startFileWatching()
+                    // Weekly background check so the toolbar can flag a yt-dlp update without Settings.
+                    await updateChecker.runIfDue(preferences: preferences)
+                }
+                // Belt-and-suspenders: re-scan whenever Grabby regains focus, covering anything FSEvents
+                // might miss (unmounted volume, coalescing edge) while the app was in the background.
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    downloadManager.revalidateMissingFiles()
+                }
+        }
+        .defaultSize(width: 720, height: 680)
+        .modelContainer(modelContainer)
+        .commands {
+            CommandGroup(after: .saveItem) {
+                Button("Open downloads folder") {
+                    NSWorkspace.shared.open(preferences.downloadDirectory)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+            }
+            CommandGroup(replacing: .help) {
+                Link("yt-dlp documentation",
+                     destination: URL(string: "https://github.com/yt-dlp/yt-dlp")!)
+            }
+        }
+
+        Settings {
+            SettingsView()
+                .environment(downloadManager)
+                .environment(preferences)
+                .environment(updateChecker)
+        }
+    }
+}

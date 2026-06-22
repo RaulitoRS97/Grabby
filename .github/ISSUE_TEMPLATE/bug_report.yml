@@ -1,0 +1,36 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Paste this URL …
+        2. Pick format …
+        3. …
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "e.g. macOS 26.1 (Apple Silicon)"
+    validations:
+      required: true
+  - type: input
+    id: grabby
+    attributes:
+      label: Grabby version
+      placeholder: "e.g. 1.0"
+  - type: textarea
+    id: error
+    attributes:
+      label: Error message / logs
+      description: The message Grabby shows, if any. Please omit anything personal.

@@ -1,0 +1,495 @@
+//
+//  YTDLPService.swift
+//  Grabby
+//
+//  Actor that owns every interaction with the yt-dlp child process. Process/Pipe are non-Sendable,
+//  so all process handling is isolated here; the streams it vends emit only Sendable types.
+//
+//  Invariants enforced here:
+//   - I1: arguments are built as a `[String]` argv and handed straight to `Process` — never a shell
+//         string. The user's URL travels as one literal element.
+//   - I2: path safety — the download `-o` is RELATIVE inside a per-job sandbox (ADR-0016), so a title
+//         can't inject an absolute path or escape the destination. Filenames are intentionally NOT
+//         `--restrict-filenames`'d, so they stay readable (spaces/parens/accents) — ADR-0018.
+//
+//  The pure helpers (argument building, progress parsing) are `nonisolated static` so they run off
+//  the actor and are unit-testable without an instance.
+//
+
+import Foundation
+
+// MARK: - Protocol
+
+/// The surface DownloadManager depends on (so it can be faked in tests).
+protocol YTDLPServicing: Sendable {
+    func fetchMetadata(url: String) async throws -> VideoMetadata
+    func fetchPlaylist(url: String) async throws -> PlaylistMetadata
+    /// `skipSponsorBlock` drops the SponsorBlock arguments for this run, used by the manager's
+    /// retry when the SponsorBlock API is unreachable (graceful degrade).
+    func download(_ request: DownloadRequest, jobID: UUID, skipSponsorBlock: Bool) async -> AsyncThrowingStream<DownloadEvent, Error>
+    func cancel(jobID: UUID) async
+    func terminateAll() async
+    /// App-wide yt-dlp options (rate limit, SponsorBlock) prepended to every invocation.
+    func setGlobalArguments(_ arguments: [String]) async
+}
+
+// MARK: - Errors
+
+/// User-facing errors. The human messages live here; Phase 5 extends the mapping from yt-dlp stderr.
+nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
+    case binariesMissing
+    case metadataTimeout
+    case metadataUnavailable
+    case metadataDecodingFailed(String)
+    /// A metadata/playlist probe that exited non-zero with a human-readable yt-dlp message — kept
+    /// distinct from `downloadFailed` so code can tell a metadata failure from a download failure (L5).
+    case metadataFailed(String)
+    /// The download itself succeeded but the SponsorBlock post-processor couldn't reach its API, which
+    /// yt-dlp treats as fatal. Distinct case so the manager can retry once WITHOUT SponsorBlock instead
+    /// of failing the whole download over an optional, externally-dependent enhancement.
+    case sponsorBlockUnavailable
+    /// A download that failed with a TRANSIENT error (YouTube 403/429, dropped connection) — distinct
+    /// case so the manager can re-run it automatically a few times (a fresh extraction usually clears
+    /// it) before surfacing this message (ADR-0021).
+    case transientDownloadError(String)
+    case downloadFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .binariesMissing:
+            return String(localized: "Grabby couldn't find its yt-dlp helper. Reinstall the app or run fetch-binaries.sh.")
+        case .metadataTimeout:
+            return String(localized: "Timed out reading the video info. Check your connection and try again.")
+        case .metadataUnavailable:
+            return String(localized: "No info came back for that URL. Make sure it points to a single video.")
+        case .metadataDecodingFailed(let detail):
+            return String(localized: "Couldn't read the video info (\(detail)).")
+        case .metadataFailed(let detail):
+            return detail
+        case .sponsorBlockUnavailable:
+            return String(localized: "Couldn't reach the SponsorBlock API; the download continued without removing sponsors.")
+        case .transientDownloadError(let detail), .downloadFailed(let detail):
+            return detail
+        }
+    }
+}
+
+// MARK: - Service
+
+actor YTDLPService: YTDLPServicing {
+
+    private let locator: BinaryLocator
+    /// Running downloads, keyed by job id, so they can be cancelled or torn down on quit (I3).
+    private var running: [UUID: ProcessLineStream] = [:]
+    /// In-flight metadata/playlist probes, so `terminateAll` stops them too (I3). They're normally
+    /// short-lived (drained then cancelled), but tracking makes teardown cover them as well.
+    private var probes: [UUID: ProcessLineStream] = [:]
+    /// App-wide options (rate limit, SponsorBlock) prepended to every yt-dlp call.
+    private var globalArguments: [String] = []
+
+    init(locator: BinaryLocator = .standard()) {
+        self.locator = locator
+    }
+
+    func setGlobalArguments(_ arguments: [String]) {
+        globalArguments = arguments
+    }
+
+    // MARK: Argument building (pure, testable)
+
+    /// Marker prefix for our machine-readable progress lines (ADR-0005).
+    nonisolated static let progressLinePrefix = "[GRABBY]|"
+    /// Marker prefix for the produced-file path line (`--print after_move:`).
+    nonisolated static let producedFileMarker = "[GRABBYFILE]"
+    /// Fixed-format progress template. Raw numeric fields (not the localized `_str` ones, which can
+    /// be `N/A`); `--progress` forces it to emit even under `--print`'s implied `--quiet`.
+    nonisolated static let progressTemplate =
+        "download:[GRABBY]|%(progress.status)s|%(progress.downloaded_bytes)d|"
+        + "%(progress.total_bytes)d|%(progress.total_bytes_estimate)d|"
+        + "%(progress.speed)f|%(progress.eta)d"
+
+    /// Arguments for a metadata probe (`-J`). The URL is the final, single argv element (I1), behind a
+    /// `--` end-of-options marker so a URL starting with `-` can't be parsed as a yt-dlp option (N3).
+    nonisolated static func metadataArguments(url: String) -> [String] {
+        ["--ignore-config", "--no-playlist", "--no-warnings", "-J", "--", url]
+    }
+
+    /// Arguments to enumerate a playlist/channel cheaply (flat, capped). URL is the last argv (I1),
+    /// behind `--` so a leading-dash URL isn't treated as an option (N3).
+    nonisolated static func playlistArguments(url: String) -> [String] {
+        ["--ignore-config", "--flat-playlist", "--no-warnings",
+         "--playlist-end", "\(Constants.maxPlaylistItems)", "-J", "--", url]
+    }
+
+    /// Per-download SANDBOX directory: yt-dlp writes EVERYTHING here (intermediates AND the finished
+    /// file) via `-P home:`, a hidden subdir of the destination on the SAME volume. Grabby then
+    /// promotes the finished file out to the real destination and removes this whole dir on every
+    /// outcome — so the user's folder only ever sees completed files and a failed/cancelled download
+    /// (even a merge that fails, which yt-dlp would otherwise relocate to `home`) leaves nothing
+    /// (ADR-0016). Per-job UUID so concurrent downloads don't collide and each cleans only its own.
+    /// Name of the hidden per-destination sandbox root (`<destination>/.grabby-tmp/<uuid>/`, ADR-0016).
+    /// Exposed so the folder watcher can ignore the heavy fragment churn an active download produces
+    /// inside it — that churn lives under a watched folder but never touches a finished file (ADR-0019).
+    nonisolated static let intermediateDirName = ".grabby-tmp"
+
+    nonisolated static func intermediateDirectory(for jobID: UUID, in destination: URL) -> URL {
+        destination.appendingPathComponent(intermediateDirName, isDirectory: true)
+            .appendingPathComponent(jobID.uuidString, isDirectory: true)
+    }
+
+    /// A non-colliding destination URL for `name` in `directory` — appends " (1)", " (2)"… (as yt-dlp
+    /// would) so promoting a finished file never overwrites an existing one (e.g. re-downloading a video).
+    nonisolated static func uniqueDestination(forName name: String, in directory: URL) -> URL {
+        let target = directory.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: target.path) else { return target }
+        let ext = (name as NSString).pathExtension
+        let stem = (name as NSString).deletingPathExtension
+        var n = 1
+        var candidate: URL
+        repeat {
+            candidate = directory.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+            n += 1
+        } while FileManager.default.fileExists(atPath: candidate.path)
+        return candidate
+    }
+
+    /// Move the finished file out of the sandbox into the real destination (same volume → instant
+    /// rename), avoiding a name collision. Returns where it landed; on a (pathological, same-volume)
+    /// move failure returns the original sandbox URL so the file is NOT lost.
+    nonisolated static func promoteFinal(from sandboxFile: URL, to destination: URL) -> URL {
+        let target = uniqueDestination(forName: sandboxFile.lastPathComponent, in: destination)
+        do { try FileManager.default.moveItem(at: sandboxFile, to: target); return target }
+        catch { return sandboxFile }
+    }
+
+    /// `--parse-metadata` value that forces the embedded `album` tag to a LITERAL title (the playlist/
+    /// channel name). Grabby downloads each list entry as a standalone video (`--no-playlist`), so
+    /// yt-dlp has no `%(playlist_title)s` to read — we inject the title Grabby already knows (ADR-0020).
+    ///
+    /// yt-dlp parses the value as `FROM:TO`, evaluates FROM as an output template, then matches the
+    /// TO-regex against the result. The escapes + sentinels are verified against yt-dlp's `MetadataParserPP`
+    /// (and a round-trip simulation of `to_action`/`field_to_template`/`format_to_regex`):
+    ///  - the title is wrapped in `=` **sentinels** on BOTH sides — FROM `=<safe>=`, TO `=%(meta_album)s=`
+    ///    (→ regex `\=(?P<meta_album>.+)\=`). The leading `=` forces a literal (a FROM of only `[A-Za-z_]`,
+    ///    e.g. "Favorites", is otherwise read as an empty FIELD). The TRAILING `=` guarantees the FROM:TO
+    ///    splitter colon is never preceded by a `\`, so a title ENDING in a backslash (e.g. "Mixtape\")
+    ///    can't make yt-dlp see the separator as escaped and abort the whole-list download. yt-dlp only
+    ///    un-escapes `\:` (never `\\`), so escaping the backslash itself does NOT round-trip — the
+    ///    trailing sentinel is the correct fix.
+    ///  - `%`→`%%`: a literal percent in an output template (same reason as the `-P home:` path, N7).
+    ///  - `:`→`\:`: the FROM:TO splitter breaks on the first UNescaped colon.
+    nonisolated static func albumParseMetadata(_ album: String) -> String {
+        let safe = album
+            .replacingOccurrences(of: "%", with: "%%")
+            .replacingOccurrences(of: ":", with: "\\:")
+        return "=\(safe)=:=%(meta_album)s="
+    }
+
+    /// Arguments for a download. Always argv-direct (I1). Filenames stay readable (no
+    /// `--restrict-filenames`, ADR-0018); path safety rides on the relative `-o` + sandbox (ADR-0016, I2).
+    nonisolated static func downloadArguments(request: DownloadRequest, ffmpegDirectory: URL?,
+                                              intermediateDirectory: URL? = nil) -> [String] {
+        var args: [String] = [
+            "--ignore-config",
+            "--no-playlist",
+            "--newline",
+            "--color", "never",
+            "--progress",
+            "-N", "\(Constants.concurrentFragments)",     // concurrent DASH/HLS fragments
+            "--fragment-retries", "\(Constants.fragmentRetries)",  // ride out flaky HLS fragments
+        ]
+        if let ffmpegDirectory {
+            args += ["--ffmpeg-location", ffmpegDirectory.path(percentEncoded: false)]
+        }
+        // yt-dlp writes everything into `home`; an isolated download points home at the per-job sandbox
+        // so the real destination only gets the file Grabby promotes out (ADR-0016). `-P home:` + a
+        // RELATIVE `-o` (below) is mandatory: yt-dlp IGNORES --paths if the -o template is absolute. `%`
+        // in the home path is escaped to `%%` so yt-dlp doesn't read it as an output-template field (N7).
+        let home = (intermediateDirectory ?? request.destinationDirectory).path(percentEncoded: false)
+        args += ["-P", "home:\(home.replacingOccurrences(of: "%", with: "%%"))"]
+        args += ["-f", request.formatSelector]
+        if let sort = request.sortOrder { args += ["-S", sort] }
+        args += request.postProcessingArguments
+
+        // Output-quality extras (Round 1): rich metadata, cover art, subtitles.
+        if request.embedMetadata {
+            args += ["--embed-metadata", "--embed-chapters"]
+            // For list downloads, force the embedded `album` tag to the playlist/channel name so a
+            // playlist becomes a coherent "album" in music apps (ADR-0020). Only meaningful alongside
+            // --embed-metadata, which writes the tag.
+            if let album = request.albumOverride, !album.isEmpty {
+                args += ["--parse-metadata", Self.albumParseMetadata(album)]
+            }
+        }
+        if request.embedThumbnail {
+            // Convert to JPEG before embedding: YouTube serves WebP thumbnails, which often fail to
+            // embed as MP3/MP4 cover art or don't render in players — JPEG is universally compatible.
+            args += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
+        }
+        if request.kind == .video, request.downloadSubtitles {
+            args += ["--write-subs", "--write-auto-subs",
+                     "--sub-langs", request.subtitleLanguage,
+                     "--embed-subs", "--convert-subs", "srt",
+                     "--no-keep-subs"]   // embed only; don't litter the folder with .srt sidecars
+        }
+
+        args += ["-o", OutputNaming.filenameTemplate(scheme: request.filenameScheme)]   // relative; see -P home above
+        args += ["--progress-template", progressTemplate]
+        args += ["--print", "after_move:\(producedFileMarker)%(filepath)s"]
+        args.append("--")                                 // end of options — a leading-dash URL is
+        args.append(request.url)                          // not an option (N3); single argv elem (I1)
+        return args
+    }
+
+    // MARK: Progress parsing (pure, testable)
+
+    /// Parse one `[GRABBY]|...` line into a `DownloadProgress`, or `nil` if the line isn't ours.
+    /// `NA` fields decode to `nil`. Prefers `total_bytes`, falling back to `total_bytes_estimate`.
+    nonisolated static func parseProgressLine(_ line: String) -> DownloadProgress? {
+        guard line.hasPrefix(progressLinePrefix) else { return nil }
+        let body = line.dropFirst(progressLinePrefix.count)
+        let fields = body.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 6 else { return nil }
+
+        let total = parseInt(fields[2])
+        let totalEstimate = parseInt(fields[3])
+        return DownloadProgress(
+            status: fields[0],
+            downloadedBytes: parseInt(fields[1]),
+            totalBytes: total ?? totalEstimate,
+            speedBytesPerSecond: parseDouble(fields[4]),
+            etaSeconds: parseInt(fields[5])
+        )
+    }
+
+    nonisolated private static func parseInt(_ field: String) -> Int? {
+        field == "NA" ? nil : Int(field)
+    }
+    nonisolated private static func parseDouble(_ field: String) -> Double? {
+        field == "NA" ? nil : Double(field)
+    }
+
+    // MARK: Metadata
+
+    func fetchMetadata(url: String) async throws -> VideoMetadata {
+        try Self.decodeMetadata(from: try await collectOutput(arguments: Self.metadataArguments(url: url)))
+    }
+
+    func fetchPlaylist(url: String) async throws -> PlaylistMetadata {
+        try Self.decodePlaylist(from: try await collectOutput(arguments: Self.playlistArguments(url: url)))
+    }
+
+    /// Run a `-J`-style probe to completion, collecting stdout, with a timeout. Drains continuously
+    /// (no pipe-buffer deadlock) and maps a non-zero exit to a human error.
+    private func collectOutput(arguments: [String]) async throws -> String {
+        guard let ytdlp = locator.resolvedYTDLPURL else { throw YTDLPError.binariesMissing }
+        // A `-J` probe runs yt-dlp's `after_filter` post-processors, including SponsorBlock — so a
+        // SponsorBlock-API outage would make a pure metadata probe exit non-zero and surface as a
+        // confusing "couldn't read the video info", with no graceful degrade (unlike the download path).
+        // SponsorBlock is download-only, so strip it from probe args (the download keeps it).
+        let process = ProcessLineStream(executableURL: ytdlp,
+                                        arguments: Self.removingSponsorBlock(globalArguments) + arguments,
+                                        environment: locator.childEnvironment())
+        let token = UUID()
+        probes[token] = process
+        defer { probes[token] = nil }
+
+        // The timeout abandons the stream (SIGTERM + finish) rather than just SIGINT, so a stalled
+        // yt-dlp or a grandchild holding the pipe open can't hang the probe forever (the EOF the
+        // stream waits on may never come; a cancelled Task does NOT end an AsyncThrowingStream).
+        do {
+            return try await process.runCollectingOutput(
+                timeout: .seconds(Constants.metadataFetchTimeoutSeconds),
+                timeoutError: { YTDLPError.metadataTimeout })
+        } catch let error as ProcessError {
+            throw Self.mapProcessError(error) { $0.map(YTDLPError.metadataFailed) ?? .metadataUnavailable }
+        }
+    }
+
+    nonisolated static func decodeMetadata(from json: String) throws -> VideoMetadata {
+        try decode(VideoMetadata.self, from: json)
+    }
+
+    nonisolated static func decodePlaylist(from json: String) throws -> PlaylistMetadata {
+        try decode(PlaylistMetadata.self, from: json)
+    }
+
+    nonisolated private static func decode<T: Decodable>(_ type: T.Type, from json: String) throws -> T {
+        let data = Data(json.utf8)
+        guard !data.isEmpty else { throw YTDLPError.metadataUnavailable }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw YTDLPError.metadataDecodingFailed(error.localizedDescription)
+        }
+    }
+
+    // MARK: Download
+
+    func download(_ request: DownloadRequest, jobID: UUID, skipSponsorBlock: Bool) -> AsyncThrowingStream<DownloadEvent, Error> {
+        let (stream, continuation) = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
+
+        guard let ytdlp = locator.resolvedYTDLPURL else {
+            continuation.finish(throwing: YTDLPError.binariesMissing)
+            return stream
+        }
+        let ffmpegDirectory = locator.resolvedFFmpegURL?.deletingLastPathComponent()
+        let globals = skipSponsorBlock ? Self.removingSponsorBlock(globalArguments) : globalArguments
+
+        // Intermediate files go to a hidden per-job temp dir (ADR-0016): the destination only ever
+        // receives the finished file. Clear any stale dir first (a leftover from a crashed run), then
+        // remove it on EVERY outcome below so a failed/cancelled download leaves nothing behind.
+        let tempDir = Self.intermediateDirectory(for: jobID, in: request.destinationDirectory)
+        try? FileManager.default.removeItem(at: tempDir)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let process = ProcessLineStream(
+            executableURL: ytdlp,
+            arguments: globals + Self.downloadArguments(request: request, ffmpegDirectory: ffmpegDirectory,
+                                                        intermediateDirectory: tempDir),
+            environment: locator.childEnvironment()
+        )
+        running[jobID] = process
+        process.run()
+
+        let task = Task {
+            var finalKeptInSandbox = false   // set only if a (pathological) promote failed (file in tempDir)
+            do {
+                for try await line in process.lines {
+                    if let progress = Self.parseProgressLine(line) {
+                        continuation.yield(.progress(progress))
+                    } else if line.hasPrefix(Self.producedFileMarker) {
+                        // yt-dlp finished a file INSIDE the sandbox — promote it to the real destination.
+                        let sandboxFile = URL(fileURLWithPath: String(line.dropFirst(Self.producedFileMarker.count)))
+                        let landed = Self.promoteFinal(from: sandboxFile, to: request.destinationDirectory)
+                        if landed == sandboxFile { finalKeptInSandbox = true }
+                        continuation.yield(.producedFile(path: landed.path))
+                    }
+                }
+                continuation.finish()
+            } catch let error as ProcessError {
+                continuation.finish(throwing: Self.mapDownloadError(error))
+            } catch {
+                continuation.finish(throwing: error)   // e.g. CancellationError
+            }
+            running[jobID] = nil
+            // Remove the whole sandbox on EVERY outcome (success / failure / cancellation) so the user's
+            // folder is left clean — unless a pathological move failure left the finished file inside it.
+            if !finalKeptInSandbox { try? FileManager.default.removeItem(at: tempDir) }
+        }
+
+        continuation.onTermination = { _ in
+            task.cancel()
+            process.cancel()
+        }
+        return stream
+    }
+
+    func cancel(jobID: UUID) {
+        cancel(jobID: jobID, escalateAfter: .seconds(Constants.cancelEscalationSeconds))
+    }
+
+    /// SIGINT the child (lets yt-dlp clean up partial files), then escalate if it ignores the signal:
+    /// after `escalateAfter` SIGTERM the tree (V8), and after another `escalateAfter` SIGKILL it via
+    /// `abandon` — a child that traps BOTH SIGINT and SIGTERM would otherwise wedge its concurrency
+    /// slot forever, deadlocking the queue (M3). `escalateAfter` is a parameter so tests can shorten it.
+    func cancel(jobID: UUID, escalateAfter: Duration) {
+        guard let process = running[jobID] else { return }
+        process.cancel()
+        Task { [weak self] in
+            try? await Task.sleep(for: escalateAfter)
+            await self?.escalateCancel(jobID: jobID, process: process, escalateAfter: escalateAfter)
+        }
+    }
+
+    private func escalateCancel(jobID: UUID, process: ProcessLineStream, escalateAfter: Duration) {
+        guard running[jobID] === process, process.isRunning else { return }
+        process.terminate()   // SIGTERM the tree
+        Task { [weak self] in
+            try? await Task.sleep(for: escalateAfter)
+            await self?.forceKillIfStillRunning(jobID: jobID, process: process)
+        }
+    }
+
+    /// Last resort: a child still alive after SIGINT+SIGTERM is SIGKILLed and its stream finished, so
+    /// the consuming Task ends and the concurrency slot is freed deterministically (M3).
+    private func forceKillIfStillRunning(jobID: UUID, process: ProcessLineStream) {
+        guard running[jobID] === process, process.isRunning else { return }
+        process.abandon(throwing: CancellationError())
+        running[jobID] = nil
+    }
+
+    /// Forcefully stop every running child — downloads AND in-flight metadata/playlist probes —
+    /// called from app teardown (invariant I3). This sends SIGTERM only; the SIGKILL escalation that
+    /// makes I3 a hard guarantee against a SIGTERM-trapping child is delivered by
+    /// `ChildProcessRegistry.terminateAll()` from `applicationWillTerminate` (see `terminate()`) (N1).
+    func terminateAll() {
+        for process in running.values { process.terminate() }
+        running.removeAll()
+        for probe in probes.values { probe.terminate() }
+        probes.removeAll()
+    }
+
+    // MARK: stderr → human error
+
+    /// Translate a non-zero-exit `ProcessError` into a `YTDLPError` with a human message. The full
+    /// stderr-pattern table lives in Phase 5; this is the baseline.
+    /// Map a download's non-zero exit. A SponsorBlock-API communication failure gets its own case so
+    /// the manager can retry without SponsorBlock; everything else maps to `.downloadFailed`.
+    nonisolated static func mapDownloadError(_ error: ProcessError) -> YTDLPError {
+        if case .terminated(_, let stderr) = error {
+            if stderr.localizedCaseInsensitiveContains("sponsorblock api") {
+                return .sponsorBlockUnavailable
+            }
+            if isTransientDownloadFailure(stderr) {
+                return .transientDownloadError(ErrorMessages.humanMessage(forStderr: stderr)
+                                               ?? String(localized: "The download failed."))
+            }
+        }
+        return mapProcessError(error) { .downloadFailed($0 ?? String(localized: "The download failed.")) }
+    }
+
+    /// Whether a download stderr is a TRANSIENT failure (YouTube 403/429, dropped connection, timeout)
+    /// that a fresh attempt usually clears — as opposed to a PERMANENT one (unavailable/private/DRM/
+    /// geo/format). Drives the manager's automatic retry (ADR-0021). A clearly-permanent signal always
+    /// wins, so a transient phrase co-occurring with one (e.g. "video unavailable") never triggers
+    /// pointless retries.
+    nonisolated static func isTransientDownloadFailure(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        let permanent = ["video unavailable", "this video is not available", "private video",
+                         "members-only", "drm protected", "removed by the uploader",
+                         "available in your country", "requires payment", "no video formats",
+                         "requested format is not available", "sign in to confirm your age"]
+        if permanent.contains(where: { lower.contains($0) }) { return false }
+        let transient = ["http error 403", "forbidden", "http error 429", "too many requests",
+                         "unable to download video data", "unable to download webpage", "urlopen error",
+                         "connection reset", "connection aborted", "connection refused", "timed out",
+                         "timeout", "temporary failure", "name resolution", "network is unreachable",
+                         "remote end closed", "read operation timed out"]
+        return transient.contains(where: { lower.contains($0) })
+    }
+
+    /// Drop `--sponsorblock-remove <value>` from an argument list (the manager's no-SponsorBlock retry).
+    nonisolated static func removingSponsorBlock(_ args: [String]) -> [String] {
+        var result: [String] = []
+        var i = 0
+        while i < args.count {
+            if args[i] == "--sponsorblock-remove" { i += 2; continue }   // skip the flag AND its value
+            result.append(args[i]); i += 1
+        }
+        return result
+    }
+
+    /// Map a non-zero exit to a `YTDLPError`. The caller supplies how to wrap a `.terminated`'s human
+    /// message into the RIGHT case for its context (a metadata probe vs a download), so a metadata
+    /// failure is no longer mislabelled as `.downloadFailed` (L5).
+    nonisolated static func mapProcessError(_ error: ProcessError,
+                                            terminated: (_ humanMessage: String?) -> YTDLPError) -> YTDLPError {
+        switch error {
+        case .launchFailed:
+            return .binariesMissing
+        case .terminated(_, let stderr):
+            return terminated(ErrorMessages.humanMessage(forStderr: stderr))
+        }
+    }
+}

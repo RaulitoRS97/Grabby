@@ -1,0 +1,47 @@
+# 0006 — yt-dlp override in Application Support + checksum-verified updater
+
+Status: Accepted (2026-06-13)
+
+## Context
+
+YouTube breaks yt-dlp every 2–6 weeks; the binary embedded in the bundle **goes stale**. Recompiling
+and re-notarizing the app for every yt-dlp release is not reasonable for personal use.
+
+## Decision
+
+- **Layered resolution** of the yt-dlp binary (`resolvedYTDLPURL`): first an **override** at
+  `~/Library/Application Support/Grabby/bin/yt-dlp` if it exists; otherwise the one embedded in the
+  bundle.
+- **In-app updater** (`BinaryUpdater`): queries the GitHub releases API, and if a newer version is
+  available it downloads `yt-dlp_macos` and the `SHA2-256SUMS` file, **verifies the SHA256** against
+  the corresponding line, and validates that the binary is a Mach-O executable **before** activating
+  it in Application Support. Atomic replacement.
+
+## Consequences
+
+- **+** The app keeps working without recompiling: the user clicks "Actualizar yt-dlp".
+- **−** Cost of managing version and verification; additional network surface.
+- The override coexists with the embedded binary (which serves as a *fallback* and as the factory
+  version).
+
+## Tests
+
+`GrabbyTests` — guardians for invariants **I4** (checksum verified before activation) and **I5**
+(executable validation) — see `docs/invariantes.md`.
+
+## Code
+
+`Grabby/Services/YTDLPService.swift` (`resolvedYTDLPURL`), `Grabby/Services/BinaryUpdater.swift`,
+`Grabby/Services/YTDLPUpdateChecker.swift`.
+
+## Note (2026-06-14) — Automatic weekly check
+
+`BinaryUpdater` required opening Settings to find out that a new version was available. We add
+`YTDLPUpdateChecker` (@MainActor @Observable): at launch, if `updateCheckIntervalDays` have elapsed
+since `lastUpdateCheck`, it checks in the background whether a new version exists and lights up an
+**indicator in the toolbar** of the main window (which *deep-links* to Settings → yt-dlp). The
+**check ≠ install** separation is deliberate: the version check is read-only and does not need a
+checksum, but **activating** the binary does — that is why downloading/verifying/installing remains
+the user's explicit action in Settings, and **I4/I5 never run in the background**. The
+`lastUpdateCheck` stamp is only updated after a successful check (a network failure retries on the
+next launch, rather than waiting another week).

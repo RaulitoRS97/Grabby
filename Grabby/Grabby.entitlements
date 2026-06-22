@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened Runtime exceptions required to run the embedded yt-dlp / ffmpeg / deno
+	     binaries shipped in Contents/Resources/bin. See docs/adr/0003-sin-sandbox-developer-id.md
+	     and docs/invariantes.md. App Sandbox is intentionally absent (no app-sandbox key). -->
+
+	<!-- Deno's V8 JIT writes & executes memory pages; without this the JS runtime crashes. -->
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+
+	<!-- Lets the app load/execute third-party binaries signed by other teams (yt-dlp, ffmpeg, deno)
+	     instead of forcing same-Team-ID library validation. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+
+	<!-- yt-dlp/ffmpeg reach YouTube and CDNs over the network. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>

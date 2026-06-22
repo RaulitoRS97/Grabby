@@ -1,0 +1,26 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg"><defs>
+<clipPath id="sq"><rect x="96" y="96" width="832" height="832" rx="196"/></clipPath>
+<linearGradient id="bg" x1="0" y1="0" x2="0.3" y2="1"><stop offset="0" stop-color="#27242B"/><stop offset="0.55" stop-color="#161519"/><stop offset="1" stop-color="#0B0A0E"/></linearGradient>
+<linearGradient id="red" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF5E5E"/><stop offset="0.5" stop-color="#EA1E2C"/><stop offset="1" stop-color="#B81521"/></linearGradient>
+<linearGradient id="redv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF4747"/><stop offset="1" stop-color="#C81A24"/></linearGradient>
+<linearGradient id="metal" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9AA0AA"/><stop offset="0.5" stop-color="#E6E9EE"/><stop offset="1" stop-color="#8A909A"/></linearGradient>
+<linearGradient id="frame" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E7EDF7"/></linearGradient>
+<radialGradient id="glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#FF6A6A" stop-opacity="0.5"/><stop offset="1" stop-color="#FF6A6A" stop-opacity="0"/></radialGradient>
+<linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.12"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+<filter id="bM" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="14"/></filter>
+<filter id="bS" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="7"/></filter>
+</defs><rect x="498" y="120" width="28" height="22" rx="6" fill="url(#metal)"/>
+<rect x="505" y="138" width="14" height="120" fill="#B9BEC8"/>
+<g stroke-linecap="round" fill="none">
+<path d="M476 300 C414 362 388 478 398 540 C404 582 410 604 430 616" stroke="url(#red)" stroke-width="50"/>
+<path d="M548 300 C610 362 636 478 626 540 C620 582 614 604 594 616" stroke="url(#red)" stroke-width="50"/>
+<path d="M512 312 C508 360 510 410 512 452" stroke="#9E1620" stroke-width="46"/>
+</g>
+<g stroke-linecap="round" fill="none" opacity="0.5">
+<path d="M470 322 C420 378 398 470 405 520" stroke="#ffffff" stroke-width="10"/>
+<path d="M554 322 C604 378 626 470 619 520" stroke="#ffffff" stroke-width="10"/>
+</g>
+<circle cx="512" cy="294" r="62" fill="url(#red)"/>
+<ellipse cx="512" cy="272" rx="40" ry="20" fill="#ffffff" opacity="0.45" filter="url(#bM)"/>
+<circle cx="512" cy="294" r="24" fill="#9E1620" opacity="0.7"/>
+<circle cx="505" cy="287" r="7" fill="#ffffff" opacity="0.85"/></svg>
