@@ -22,22 +22,26 @@ struct YTDLPServiceTerminateTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let fakeYTDLP = dir.appendingPathComponent("yt-dlp")
-        try Data("#!/bin/sh\nsleep 30\n".utf8).write(to: fakeYTDLP)
+        let launched = dir.appendingPathComponent("launched")
+        try Data("#!/bin/sh\nsleep 30 & : > '\(launched.path)'; wait\n".utf8).write(to: fakeYTDLP)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeYTDLP.path)
 
         let locator = BinaryLocator(bundleBinDirectory: nil, overrideDirectory: dir, devBinDirectory: nil)
         let service = YTDLPService(locator: locator)
 
         // The probe blocks on `sleep`; time how long until it returns once we tear the service down.
-        let probe = Task { () -> TimeInterval in
-            let start = Date()
-            _ = try? await service.fetchMetadata(url: "https://example.com/v")
-            return Date().timeIntervalSince(start)
+        let probe = Task { _ = try? await service.fetchMetadata(url: "https://example.com/v") }
+        // Wait for the child itself, and for its own child: on a busy Mac that can take longer than any fixed
+        // pause, and one being launched at the very moment of the teardown can escape it.
+        for _ in 0..<400 where !FileManager.default.fileExists(atPath: launched.path) {
+            try await Task.sleep(for: .milliseconds(50))
         }
-        try? await Task.sleep(for: .milliseconds(400))   // let the child process spawn
+        #expect(FileManager.default.fileExists(atPath: launched.path))
+        let start = Date()
         await service.terminateAll()
 
-        let elapsed = await probe.value
+        await probe.value
+        let elapsed = Date().timeIntervalSince(start)
         // R8: killed at teardown (~instant); without it, the probe waits out the 30s metadata timeout.
         #expect(elapsed < 5)
     }

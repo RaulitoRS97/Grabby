@@ -170,14 +170,13 @@ struct YTDLPArgumentsTests {
         #expect(FileManager.default.fileExists(atPath: sandboxFile.path)) // …and still on disk
     }
 
-    @Test func homePathEscapesPercentForTemplateSafety() {
-        // N7: a literal `%` in the chosen folder is escaped to `%%` in `-P home:`, else yt-dlp reads it as
-        // an output-template field and corrupts the path. The `-o` is RELATIVE now, so this is the only
-        // place the destination is escaped (the dead absolute-`-o` builder that used to do it is gone).
+    @Test func homePathIsNotEscaped() {
+        // yt-dlp doesn't read `-P` as a template: a `%%` would stay as it is and name another folder. What it
+        // really does is checked in RealYTDLPOptionsTests.worksInTheFolderItIsGiven.
         let dest = URL(fileURLWithPath: "/Users/x/100%off", isDirectory: true)
         let request = DownloadRequest(url: "u", kind: .audio, destinationDirectory: dest)
         #expect(pValue(YTDLPService.downloadArguments(request: request, ffmpegDirectory: nil))
-                == "home:/Users/x/100%%off/")
+                == "home:/Users/x/100%off/")
     }
 
     // MARK: ADR-0004 — H.264 by default, AV1/VP9 only when the toggle is on.

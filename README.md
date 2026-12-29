@@ -54,6 +54,7 @@ liable for misuse. Please respect creators and platform rules.
 - Download **MP4 (H.264)** for broad QuickTime/Apple compatibility, with an opt-in **4K (AV1/VP9)** toggle
   and an **MKV** option, at 480p–2160p — or extract audio as **MP3 / M4A / Opus / FLAC / WAV**.
 - Real-time progress (percent, speed, ETA), cancel/pause/resume, and a configurable queue (1–6 at once).
+- Record **live streams**: stop whenever you want and what was recorded is saved, also if you quit Grabby.
 - Library with a status sidebar (downloading / queued / completed / failed), search, and multi-select bulk
   actions. In-progress downloads stay on top, in playlist order.
 - Per-download actions (row + right-click): open, reveal in Finder, copy link, download again, remove, or

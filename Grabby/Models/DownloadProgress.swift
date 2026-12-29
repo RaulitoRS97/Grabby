@@ -34,6 +34,11 @@ nonisolated struct DownloadProgress: Sendable, Equatable {
 nonisolated enum DownloadEvent: Sendable, Equatable {
     /// A progress sample.
     case progress(DownloadProgress)
-    /// The absolute path of the produced file, reported by yt-dlp after the file is moved into place.
+    /// This is a live stream and its recording begins.
+    case recordingStarted
+    /// What begins now isn't a live stream: if the page had one before, its recording is over.
+    case recordingEnded
+    /// The absolute path of the produced file, reported by yt-dlp after the file is moved into place, or of the
+    /// live recording that Grabby saved when yt-dlp couldn't finish it (ADR-0025).
     case producedFile(path: String)
 }

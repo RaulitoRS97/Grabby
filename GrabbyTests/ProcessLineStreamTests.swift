@@ -125,15 +125,20 @@ struct ProcessLineStreamTests {
         #expect(Date().timeIntervalSince(start) < 5)
     }
 
+    /// Up to 10 s, well under the 30 s these children live: on a busy Mac no fixed pause is long enough.
+    private func waitUntil(_ predicate: () -> Bool) async throws {
+        for _ in 0..<200 where !predicate() { try await Task.sleep(for: .milliseconds(50)) }
+    }
+
     /// T7: abandon() force-kills a child that IGNORES SIGTERM, so a timed-out probe can't keep its
-    /// pipe fds (and the object) alive. `trap '' TERM` makes the child survive SIGTERM; only the
-    /// SIGKILL in abandon ends it. Sabotage (revert abandon to process.terminate()/SIGTERM) leaves it
-    /// running and this fails.
+    /// pipe fds (and the object) alive. The `trap` makes the child survive SIGTERM, and the SIGINT that
+    /// ending the stream sends; only the SIGKILL in abandon ends it. Sabotage (revert abandon to
+    /// process.terminate()/SIGTERM) leaves it running and this fails.
     @Test func abandonForceKillsChildIgnoringSigterm() async throws {
         struct TimedOut: Error {}
-        let s = stream("trap '' TERM; sleep 30")
+        let s = stream("trap '' INT TERM; sleep 30")
         _ = try? await s.runCollectingOutput(timeout: .milliseconds(300), timeoutError: { TimedOut() })
-        try? await Task.sleep(for: .milliseconds(400))
+        try await waitUntil { !s.isRunning }
         #expect(!s.isRunning)
     }
 
@@ -155,7 +160,8 @@ struct ProcessLineStreamTests {
         proc.environment = Self.env
         try proc.run()
         defer { proc.terminate() }
-        try? await Task.sleep(for: .milliseconds(500))   // let sh fork its child
+        // Wait for sh to fork its child: on a busy Mac that can take longer than any fixed pause.
+        try await waitUntil { !ChildProcessRegistry.descendants(of: proc.processIdentifier).isEmpty }
 
         let descendants = ChildProcessRegistry.descendants(of: proc.processIdentifier)
         #expect(!descendants.isEmpty)                    // the `sleep` grandchild is discovered
@@ -170,16 +176,16 @@ struct ProcessLineStreamTests {
         let registry = ChildProcessRegistry()
         let proc = Process()
         proc.executableURL = Self.shell
-        proc.arguments = ["-c", "trap '' TERM; sleep 30"]
+        proc.arguments = ["-c", "trap '' TERM; sleep 30; :"]
         proc.environment = Self.env
         try proc.run()
         let pid = proc.processIdentifier
         defer { kill(pid, SIGKILL) }
         registry.register(pid)
-        try? await Task.sleep(for: .milliseconds(300))
+        try await waitUntil { !ChildProcessRegistry.descendants(of: pid).isEmpty }   // its trap is already set
 
         registry.terminateAll()                          // SIGTERM (trapped) → grace → SIGKILL
-        try? await Task.sleep(for: .milliseconds(300))
+        try await waitUntil { !proc.isRunning }
         #expect(!proc.isRunning)
     }
 

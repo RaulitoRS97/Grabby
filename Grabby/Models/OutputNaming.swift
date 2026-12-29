@@ -41,7 +41,7 @@ nonisolated enum OutputNaming {
 
     /// The RELATIVE `-o` template (filename only, no directory), with the chosen `scheme` and the title
     /// truncated to `maxTitleBytes` UTF-8 bytes via the `.NB` modifier. Used with `-P home:<dir>` (the
-    /// destination is passed there, %-escaped, by `YTDLPService.downloadArguments`) because yt-dlp
+    /// destination is passed there by `YTDLPService.downloadArguments`) because yt-dlp
     /// IGNORES `--paths` when the `-o` template is an absolute path (ADR-0016). The title/id/date fields
     /// are intentional template syntax. e.g. `%(title).200B [%(id)s].%(ext)s`.
     static func filenameTemplate(

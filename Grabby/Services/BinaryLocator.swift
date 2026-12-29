@@ -96,12 +96,17 @@ nonisolated struct BinaryLocator: Sendable {
         URL.cachesDirectory.appending(path: "com.raul.Grabby/pycache", directoryHint: .isDirectory)
     }
 
-    /// The child-process environment: inherits the current one, prepends our PATH and keeps Python's
-    /// bytecode out of the app bundle.
+    /// The certificates of the certificate authorities that macOS trusts. The embedded ffmpeg, which connects by
+    /// itself to live streams, checks them but looks for them in a folder of the machine that built it (ADR-0025).
+    private static let systemCertificates = "/etc/ssl/cert.pem"
+
+    /// The child-process environment: inherits the current one, prepends our PATH, keeps Python's bytecode out
+    /// of the app bundle and tells ffmpeg where the certificates are.
     func childEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = base
         env["PATH"] = pathValue(base: base["PATH"] ?? "/usr/bin:/bin")
         env["PYTHONPYCACHEPREFIX"] = Self.pythonCacheDirectory.path(percentEncoded: false)
+        env["SSL_CERT_FILE"] = base["SSL_CERT_FILE"] ?? Self.systemCertificates
         return env
     }
 }

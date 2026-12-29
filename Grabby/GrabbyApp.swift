@@ -14,8 +14,11 @@ import Combine
 /// Terminates child processes when the app quits (invariant I3) — they would otherwise be reparented
 /// to launchd and keep running.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var downloadManager: DownloadManager?
+
     func applicationWillTerminate(_ notification: Notification) {
         ChildProcessRegistry.shared.terminateAll()
+        downloadManager?.saveRecordingsBeforeQuitting()
         // Reset the Dock tile deterministically: quitting mid-batch otherwise leaves the progress bar/
         // badge on the icon through teardown, since SummaryFooter.onDisappear only clears it when idle
         // (coderreview #21).
@@ -63,6 +66,7 @@ struct GrabbyApp: App {
                 .environment(preferences)
                 .environment(updateChecker)
                 .task {
+                    appDelegate.downloadManager = downloadManager
                     await UserNotificationNotifier.requestAuthorization()
                     // Install global args BEFORE resuming jobs so resumed downloads use them.
                     await downloadManager.applyGlobalArguments(YTDLPGlobalOptions.arguments(

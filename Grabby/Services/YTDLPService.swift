@@ -137,15 +137,28 @@ actor YTDLPService: YTDLPServicing {
     private var strandedInSandbox: Set<UUID> = []
     /// Open downloads that already produced a file: running yt-dlp again would duplicate it.
     private var producedFile: Set<UUID> = []
+    /// Open downloads whose live recording is under way or being finished. The marker in the sandbox outlives
+    /// that when the recording couldn't be moved out.
+    private var recording: Set<UUID> = []
+    /// Where each open download works.
+    private var sandboxes: [UUID: URL] = [:]
     /// While in the future, YouTube is assumed to still be bot-checking this network, so the embedded
     /// player goes first (ADR-0022).
     private var botCheckedUntil: ContinuousClock.Instant?
     private let botCheckMemory: Duration
+    /// How long a stopped live recording may go without writing anything before it is considered hung.
+    private let recordingStall: Duration
+    /// Injectable so tests can simulate the app's teardown.
+    private let registry: ChildProcessRegistry
 
     init(locator: BinaryLocator = .standard(),
-         botCheckMemory: Duration = .seconds(Constants.botCheckMemorySeconds)) {
+         botCheckMemory: Duration = .seconds(Constants.botCheckMemorySeconds),
+         recordingStall: Duration = .seconds(Constants.recordingStallSeconds),
+         registry: ChildProcessRegistry = .shared) {
         self.locator = locator
         self.botCheckMemory = botCheckMemory
+        self.recordingStall = recordingStall
+        self.registry = registry
     }
 
     func setGlobalArguments(_ arguments: [String]) {
@@ -158,6 +171,8 @@ actor YTDLPService: YTDLPServicing {
     nonisolated static let progressLinePrefix = "[GRABBY]|"
     /// Marker prefix for the produced-file path line (`--print after_move:`).
     nonisolated static let producedFileMarker = "[GRABBYFILE]"
+    /// Marker prefix for the line that says whether this is a live stream, and its file (`--print before_dl:`).
+    nonisolated static let liveMarker = "[GRABBYLIVE]"
     /// Fixed-format progress template. Raw numeric fields (not the localized `_str` ones, which can
     /// be `N/A`); `--progress` forces it to emit even under `--print`'s implied `--quiet`.
     nonisolated static let progressTemplate =
@@ -233,7 +248,7 @@ actor YTDLPService: YTDLPServicing {
     ///    can't make yt-dlp see the separator as escaped and abort the whole-list download. yt-dlp only
     ///    un-escapes `\:` (never `\\`), so escaping the backslash itself does NOT round-trip — the
     ///    trailing sentinel is the correct fix.
-    ///  - `%`→`%%`: a literal percent in an output template (same reason as the `-P home:` path, N7).
+    ///  - `%`→`%%`: a literal percent in an output template.
     ///  - `:`→`\:`: the FROM:TO splitter breaks on the first UNescaped colon.
     nonisolated static func albumParseMetadata(_ album: String) -> String {
         let safe = album
@@ -263,10 +278,10 @@ actor YTDLPService: YTDLPServicing {
         }
         // yt-dlp writes everything into `home`; an isolated download points home at the per-job sandbox
         // so the real destination only gets the file Grabby promotes out (ADR-0016). `-P home:` + a
-        // RELATIVE `-o` (below) is mandatory: yt-dlp IGNORES --paths if the -o template is absolute. `%`
-        // in the home path is escaped to `%%` so yt-dlp doesn't read it as an output-template field (N7).
+        // RELATIVE `-o` (below) is mandatory: yt-dlp IGNORES --paths if the -o template is absolute.
+        // The path goes as it is: it isn't a template, and a `%` escaped to `%%` names another folder.
         let home = (intermediateDirectory ?? request.destinationDirectory).path(percentEncoded: false)
-        args += ["-P", "home:\(home.replacingOccurrences(of: "%", with: "%%"))"]
+        args += ["-P", "home:\(home)"]
         args += client.arguments
         args += ["-f", request.formatSelector(for: client)]
         if let sort = request.sortOrder { args += ["-S", sort] }
@@ -296,6 +311,7 @@ actor YTDLPService: YTDLPServicing {
 
         args += ["-o", OutputNaming.filenameTemplate(scheme: request.filenameScheme)]   // relative; see -P home above
         args += ["--progress-template", progressTemplate]
+        args += ["--print", "before_dl:\(liveMarker)%(is_live)s|%(filename)s"]
         args += ["--print", "after_move:\(producedFileMarker)%(filepath)s"]
         args.append("--")                                 // end of options — a leading-dash URL is
         args.append(request.url)                          // not an option (N3); single argv elem (I1)
@@ -452,10 +468,11 @@ actor YTDLPService: YTDLPServicing {
 
         // Intermediate files go to a hidden per-job temp dir (ADR-0016): the destination only ever
         // receives the finished file. It is removed on EVERY outcome below, so a failed/cancelled
-        // download leaves nothing behind.
+        // download leaves nothing behind (a live recording is saved first, ADR-0025).
         let tempDir = Self.intermediateDirectory(for: jobID, in: request.destinationDirectory)
 
         openDownloads.insert(jobID)
+        sandboxes[jobID] = tempDir
         let task = Task {
             var failure: Error?
             do {
@@ -474,9 +491,15 @@ actor YTDLPService: YTDLPServicing {
             openDownloads.remove(jobID)
             stopRequested.remove(jobID)
             producedFile.remove(jobID)
+            recording.remove(jobID)
+            sandboxes[jobID] = nil
             // Remove the whole sandbox on EVERY outcome (success / failure / cancellation) so the user's
-            // folder is left clean — unless a pathological move failure left the finished file inside it.
-            if strandedInSandbox.remove(jobID) == nil { try? FileManager.default.removeItem(at: tempDir) }
+            // folder is left clean — unless a pathological move failure left the finished file inside it, or
+            // Grabby is quitting with a recording that the manager has yet to save (ADR-0025).
+            let isLeftToTheManager = registry.isShuttingDown && LiveRecording.isMarked(tempDir)
+            if strandedInSandbox.remove(jobID) == nil, !isLeftToTheManager {
+                try? FileManager.default.removeItem(at: tempDir)
+            }
             continuation.finish(throwing: failure)
         }
 
@@ -489,35 +512,77 @@ actor YTDLPService: YTDLPServicing {
     private func runDownload(jobID: UUID, executable: URL, sandbox: URL, arguments: [String],
                              destination: URL,
                              continuation: AsyncThrowingStream<DownloadEvent, Error>.Continuation) async throws {
-        // A cancel can arrive before the first launch or between two attempts, with no child to signal.
-        guard !stopRequested.contains(jobID), !Task.isCancelled else { throw CancellationError() }
+        // A cancel can arrive before the first launch or between two attempts, with no child to signal. And
+        // when quitting, a second attempt would take away the recording that the manager is about to save.
+        guard !stopRequested.contains(jobID), !Task.isCancelled, !registry.isShuttingDown else { throw CancellationError() }
+        if recording.remove(jobID) != nil { continuation.yield(.recordingEnded) }   // the other client recorded nothing
 
         // Start from an empty sandbox: leftovers of a crashed run or of the previous attempt.
-        try? FileManager.default.removeItem(at: sandbox)
+        LiveRecording.clear(sandbox, savingTo: destination)
         try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
 
         let process = ProcessLineStream(executableURL: executable, arguments: arguments,
-                                        environment: locator.childEnvironment())
+                                        environment: locator.childEnvironment(), registry: registry)
         running[jobID] = process
         defer { running[jobID] = nil }
         process.run()
 
+        var failure: Error?
+        var savedRecording = false
         do {
             for try await line in process.lines {
                 if let progress = Self.parseProgressLine(line) {
                     continuation.yield(.progress(progress))
+                } else if line.hasPrefix(Self.liveMarker) {
+                    // A page can hold several videos. A recording still here is one that yt-dlp failed to process.
+                    if let saved = LiveRecording.rescue(from: sandbox, to: destination) {
+                        deliver(saved, jobID: jobID, sandbox: sandbox, continuation: continuation)
+                        savedRecording = true
+                    }
+                    // After a stop, yt-dlp may go on with the page: `escalateCancel` ends that. Doing it here
+                    // would orphan the ffmpeg that is being launched right now.
+                    let live = Self.liveMarker + "True|", isLive = line.hasPrefix(live)
+                    if isLive, !stopRequested.contains(jobID) {
+                        LiveRecording.mark(sandbox, file: String(line.dropFirst(live.count)))
+                        recording.insert(jobID)
+                        continuation.yield(.recordingStarted)
+                    } else if !strandedInSandbox.contains(jobID) {
+                        LiveRecording.unmark(sandbox)   // left by a live stream that recorded nothing
+                    }
+                    if !isLive, !stopRequested.contains(jobID) { continuation.yield(.recordingEnded) }
                 } else if line.hasPrefix(Self.producedFileMarker) {
                     // yt-dlp finished a file INSIDE the sandbox — promote it to the real destination.
                     let sandboxFile = URL(fileURLWithPath: String(line.dropFirst(Self.producedFileMarker.count)))
                     let landed = Self.promoteFinal(from: sandboxFile, to: destination)
-                    producedFile.insert(jobID)
-                    if landed == sandboxFile { strandedInSandbox.insert(jobID) }
-                    continuation.yield(.producedFile(path: landed.path))
+                    if LiveRecording.isMarked(sandbox) { savedRecording = true }
+                    deliver(landed, jobID: jobID, sandbox: sandbox, continuation: continuation)
                 }
             }
         } catch let error as ProcessError {
-            throw Self.mapDownloadError(error)
+            failure = Self.mapDownloadError(error)
+        } catch {
+            failure = error
         }
+        // However a live recording ended (killed, failed while processing it…), what was recorded is the
+        // result: it can't be downloaded again (ADR-0025). When quitting, the manager saves it.
+        if !registry.isShuttingDown, let saved = LiveRecording.rescue(from: sandbox, to: destination) {
+            return deliver(saved, jobID: jobID, sandbox: sandbox, continuation: continuation)
+        }
+        // A recording saved is the result, even if the page's next video was stopped or failed.
+        if savedRecording { return }
+        if let failure { throw failure }
+    }
+
+    private func deliver(_ file: URL, jobID: UUID, sandbox: URL,
+                         continuation: AsyncThrowingStream<DownloadEvent, Error>.Continuation) {
+        producedFile.insert(jobID)
+        recording.remove(jobID)
+        if LiveRecording.isInside(file, sandbox) {
+            strandedInSandbox.insert(jobID)
+        } else if !strandedInSandbox.contains(jobID) {
+            LiveRecording.unmark(sandbox)
+        }
+        continuation.yield(.producedFile(path: file.path))
     }
 
     func cancel(jobID: UUID) {
@@ -528,23 +593,42 @@ actor YTDLPService: YTDLPServicing {
     /// after `escalateAfter` SIGTERM the tree (V8), and after another `escalateAfter` SIGKILL it via
     /// `abandon` — a child that traps BOTH SIGINT and SIGTERM would otherwise wedge its concurrency
     /// slot forever, deadlocking the queue (M3). `escalateAfter` is a parameter so tests can shorten it.
+    ///
+    /// A SIGINT ends a live stream well, but aborts yt-dlp while it processes the recording. So only the
+    /// first request sends it, and only if the stream isn't over yet (ADR-0025).
     func cancel(jobID: UUID, escalateAfter: Duration) {
-        guard openDownloads.contains(jobID) else { return }
-        stopRequested.insert(jobID)
-        guard let process = running[jobID] else { return }
-        process.cancel()
+        guard openDownloads.contains(jobID), stopRequested.insert(jobID).inserted,
+              let process = running[jobID] else { return }
+        let isBeingFinished = recording.contains(jobID) && sandboxes[jobID].map(LiveRecording.hasEnded) == true
+        if !isBeingFinished { process.cancel() }
         Task { [weak self] in
             try? await Task.sleep(for: escalateAfter)
             await self?.escalateCancel(jobID: jobID, process: process, escalateAfter: escalateAfter)
         }
     }
 
-    private func escalateCancel(jobID: UUID, process: ProcessLineStream, escalateAfter: Duration) {
+    private func escalateCancel(jobID: UUID, process: ProcessLineStream, escalateAfter: Duration) async {
+        await waitWhileFinishingRecording(jobID: jobID, process: process, checkEvery: escalateAfter)
         guard running[jobID] === process, process.isRunning else { return }
         process.terminate()   // SIGTERM the tree
         Task { [weak self] in
             try? await Task.sleep(for: escalateAfter)
             await self?.forceKillIfStillRunning(jobID: jobID, process: process)
+        }
+    }
+
+    /// yt-dlp takes a stop as the normal end of a live stream and then rewrites the whole recording, which
+    /// for several hours of video takes minutes. Give it as long as it keeps writing (ADR-0025). If instead it
+    /// is still recording, it missed the stop, and what it writes doesn't count.
+    private func waitWhileFinishingRecording(jobID: UUID, process: ProcessLineStream, checkEvery: Duration) async {
+        guard let sandbox = sandboxes[jobID], LiveRecording.hasRecording(in: sandbox) else { return }
+        var last = LiveRecording.activity(in: sandbox)
+        var lastChange = SuspendingClock.now   // the time the Mac sleeps is not a hang
+        while running[jobID] === process, process.isRunning, recording.contains(jobID),
+              .now - lastChange < recordingStall {
+            try? await Task.sleep(for: checkEvery)
+            let current = LiveRecording.activity(in: sandbox)
+            if current != last, LiveRecording.hasEnded(in: sandbox) { (last, lastChange) = (current, .now) }
         }
     }
 

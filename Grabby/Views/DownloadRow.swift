@@ -97,7 +97,12 @@ struct DownloadRow: View {
     @ViewBuilder private var statusLine: some View {
         switch job.state {
         case .downloading:
-            if manager.isPostProcessing(job.id) {
+            if manager.isFinishingRecording(job.id) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Finishing the recording…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if manager.isPostProcessing(job.id) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Processing…").font(.caption).foregroundStyle(.secondary)
@@ -118,6 +123,13 @@ struct DownloadRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 }
+            } else if let since = manager.recordingSince[job.id] {
+                HStack(spacing: 6) {
+                    Image(systemName: "record.circle").foregroundStyle(.red)
+                    Text("Recording live")
+                    Text(since, style: .timer).monospacedDigit()
+                }
+                .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text("Starting…").font(.caption).foregroundStyle(.secondary)
             }
@@ -147,12 +159,17 @@ struct DownloadRow: View {
     @ViewBuilder private var actions: some View {
         switch job.state {
         case .downloading, .queued:
-            Button(role: .destructive) { manager.cancel(job.id) } label: {
-                Image(systemName: "xmark.circle.fill")
+            if manager.recordingSince[job.id] != nil {
+                // Stopping a recording keeps it, unlike cancelling a download.
+                iconButton("stop.circle.fill", String(localized: "Stop and save the recording")) { manager.cancel(job.id) }
+            } else {
+                Button(role: .destructive) { manager.cancel(job.id) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.borderless)
+                .help("Cancel")
+                .accessibilityLabel("Cancel")
             }
-            .buttonStyle(.borderless)
-            .help("Cancel")
-            .accessibilityLabel("Cancel")
         case .completed:
             HStack(spacing: 2) {
                 if isMissing {
@@ -210,8 +227,14 @@ struct DownloadRow: View {
             }
         case .downloading, .queued:
             Button { copyLink() } label: { Label("Copy link", systemImage: "link") }
-            Button(role: .destructive) { manager.cancel(job.id) } label: {
-                Label("Cancel download", systemImage: "xmark.circle")
+            if manager.recordingSince[job.id] != nil {
+                Button { manager.cancel(job.id) } label: {
+                    Label("Stop and save the recording", systemImage: "stop.circle")
+                }
+            } else {
+                Button(role: .destructive) { manager.cancel(job.id) } label: {
+                    Label("Cancel download", systemImage: "xmark.circle")
+                }
             }
         }
     }
