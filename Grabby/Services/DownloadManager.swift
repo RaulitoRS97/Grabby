@@ -49,6 +49,8 @@ final class DownloadManager {
     private(set) var liveProgress: [UUID: DownloadProgress] = [:]
     /// Jobs whose network transfer finished and are now in ffmpeg post-processing (no progress).
     private(set) var postProcessing: Set<UUID> = []
+    /// Jobs recording a live stream, and since when.
+    private(set) var recordingSince: [UUID: Date] = [:]
     /// Completed jobs whose produced file is no longer on disk (moved/deleted in Finder). Recomputed by
     /// `revalidateMissingFiles()`; the UI reads it to show a "moved or deleted" state instead of
     /// offering Open / Show in Finder / Move to Trash on a file that is gone (ADR-0019).
@@ -72,6 +74,9 @@ final class DownloadManager {
     /// re-populating the live maps for a job that's going away (N14) and (b) honour the cancel even if
     /// the child happens to exit 0 before the SIGINT lands (N16).
     private var cancelRequested: Set<UUID> = []
+    /// Recordings removed from the list: their row stays until the file is saved, so that a crash meanwhile
+    /// doesn't leave it hidden with nothing pointing to it (ADR-0025).
+    private var removeWhenFinished: Set<UUID> = []
     /// Active jobs interrupted by a pause. Like `cancelRequested`, but `run()` returns them to the
     /// queue (re-downloaded on resume) instead of marking them cancelled/failed (ADR-0011).
     private var pauseRequested: Set<UUID> = []
@@ -154,6 +159,12 @@ final class DownloadManager {
     func progress(for id: UUID) -> DownloadProgress? { liveProgress[id] }
     func isPostProcessing(_ id: UUID) -> Bool { postProcessing.contains(id) }
     func isActive(_ id: UUID) -> Bool { activeTasks[id] != nil }
+    /// Whether a live recording is over, by the user's choice or the stream's, and its file is being
+    /// finished, which can take minutes (ADR-0025).
+    func isFinishingRecording(_ id: UUID) -> Bool {
+        recordingSince[id] != nil
+            && (cancelRequested.contains(id) || pauseRequested.contains(id) || postProcessing.contains(id))
+    }
     /// Whether a completed job's produced file has gone missing from disk (ADR-0019).
     func isFileMissing(_ id: UUID) -> Bool { missingFileJobIDs.contains(id) }
 
@@ -318,8 +329,9 @@ final class DownloadManager {
 
     /// Pause or resume the whole queue (ADR-0011). Pausing stops dispatching new jobs AND interrupts
     /// the active ones (SIGINT, like cancel) so `run()` returns them to `.queued` — they re-download on
-    /// resume. Resuming dispatches again. The flag is persisted by the UI, so a pause survives relaunch.
-    /// Either way the user has taken over, so a hold ends too (ADR-0024).
+    /// resume, except a live recording, which ends and is saved (ADR-0025). Resuming dispatches again. The flag
+    /// is persisted by the UI, so a pause survives relaunch. Either way the user has taken over, so a hold ends
+    /// too (ADR-0024).
     func setPaused(_ paused: Bool) {
         guard paused != isPaused || hold != nil else { return }
         hold = nil
@@ -337,6 +349,7 @@ final class DownloadManager {
     /// Remove a finished job from history (and optionally cancel if still running). The downloaded
     /// file on disk is left untouched — see `moveToTrash(_:)` for the destructive variant.
     func remove(_ jobID: UUID) {
+        if deferRemovalOfRecording(jobID) { return }
         let wasActive = activeTasks[jobID] != nil
         if wasActive { cancel(jobID) }
         var wasTerminal = false
@@ -356,6 +369,43 @@ final class DownloadManager {
         refreshWatchedDirectories()   // its folder may no longer hold a watched file (ADR-0019)
     }
 
+    /// Stop a recording that is being removed and leave the removal for when its file is saved.
+    private func deferRemovalOfRecording(_ jobID: UUID) -> Bool {
+        guard activeTasks[jobID] != nil, recordingSince[jobID] != nil else { return false }
+        removeWhenFinished.insert(jobID)
+        cancel(jobID)
+        return true
+    }
+
+    /// Quitting ends a live recording: put it in its folder and complete its job on the way out. Call it
+    /// when no child process is left to write to it.
+    func saveRecordingsBeforeQuitting() {
+        for jobID in recordingSince.keys {
+            guard let job = job(for: jobID) else { continue }
+            if !completeWithLeftoverRecording(job), cancelRequested.contains(jobID) {
+                job.state = .cancelled         // or the next launch would record what the user stopped
+                job.completedAt = .now
+            }
+            if removeWhenFinished.contains(jobID) { modelContext.delete(job) }   // `finish` won't run any more
+        }
+        try? modelContext.save()
+    }
+
+    /// Complete an interrupted job with the recording still in its sandbox. False if there is none.
+    @discardableResult
+    private func completeWithLeftoverRecording(_ job: DownloadJob) -> Bool {
+        let destination = URL(fileURLWithPath: job.destinationPath, isDirectory: true)
+        let sandbox = YTDLPService.intermediateDirectory(for: job.id, in: destination)
+        guard LiveRecording.isMarked(sandbox),
+              let saved = LiveRecording.clear(sandbox, savingTo: destination) else { return false }
+        job.state = .completed
+        job.outputPath = saved.path
+        job.fileSizeBytes = Self.fileSize(atPath: saved.path)
+        job.errorMessage = nil
+        job.completedAt = .now
+        return true
+    }
+
     /// Best-effort removal of a job's intermediate-files dir — typically a leftover from a CRASHED
     /// download (a normally-finished/failed/cancelled one already cleaned its own sandbox on exit,
     /// ADR-0016). So deleting a download from the list also reclaims any orphaned partials.
@@ -365,7 +415,7 @@ final class DownloadManager {
         // NEVER delete a completed file that a pathological promote-failure kept INSIDE the sandbox —
         // `remove` is the non-destructive action; destroying the user's only copy would break that.
         if let output = job.outputPath, output.hasPrefix(sandbox.path(percentEncoded: false)) { return }
-        try? FileManager.default.removeItem(at: sandbox)
+        LiveRecording.clear(sandbox, savingTo: URL(fileURLWithPath: job.destinationPath, isDirectory: true))
     }
 
     /// Remove several jobs from the list at once (records only; files untouched), with a SINGLE save
@@ -373,7 +423,7 @@ final class DownloadManager {
     /// downloads among them are cancelled first; their record is then deleted like the single `remove`.
     func remove(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        for id in ids {
+        for id in ids where !deferRemovalOfRecording(id) {
             let wasActive = activeTasks[id] != nil
             if wasActive { cancel(id) }
             var wasTerminal = false
@@ -447,7 +497,9 @@ final class DownloadManager {
         let descriptor = FetchDescriptor<DownloadJob>(
             predicate: #Predicate { $0.stateRaw == downloadingRaw })
         for job in (try? modelContext.fetch(descriptor)) ?? [] where activeTasks[job.id] == nil {
-            job.state = .queued
+            // A recording cut short by a crash is over: starting it again would record, unattended, a stream
+            // the user may have already stopped (ADR-0025).
+            if !completeWithLeftoverRecording(job) { job.state = .queued }
         }
         try? modelContext.save()
         // Seed the batch with the jobs we're about to run so the global bar reflects a queue restored
@@ -608,11 +660,18 @@ final class DownloadManager {
                 case .progress(let progress):
                     // A removed/cancelling job is going away — don't re-populate its live maps (N14).
                     if cancelRequested.contains(jobID) { continue }
-                    liveProgress[jobID] = progress
+                    // Of a live recording, the row says that it records and for how long: it has no end to measure.
+                    liveProgress[jobID] = recordingSince[jobID] == nil ? progress : nil
                     // A video+audio download reports the video stream "finished", then starts a fresh
                     // "downloading" pass for the audio. Clear post-processing on any non-finished tick
                     // so the progress bar reappears instead of being stuck on "Processing…" (R3).
                     if progress.isFinished { postProcessing.insert(jobID) } else { postProcessing.remove(jobID) }
+                case .recordingStarted:
+                    recordingSince[jobID] = .now
+                    liveProgress[jobID] = nil      // left by something fetched before it, like subtitles
+                    postProcessing.remove(jobID)
+                case .recordingEnded:
+                    recordingSince[jobID] = nil
                 case .producedFile(let path):
                     let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty { producedPath = trimmed }   // ignore an empty filepath (N12)
@@ -650,6 +709,7 @@ final class DownloadManager {
                 // The download itself was fine; only the optional SponsorBlock post-processor couldn't
                 // reach its API (yt-dlp makes that fatal). Re-run ONCE without SponsorBlock so the user
                 // still gets the file (sponsor removal simply skipped) instead of a hard failure.
+                recordingSince[jobID] = nil
                 await run(jobID: jobID, request: request, skipSponsorBlock: true, attempt: attempt)
             } else if !isOnline, (error as? YTDLPError)?.mayComeFromLostNetwork == true {
                 // The Mac has no network: not the video's fault, and the rest of the queue would fail the
@@ -666,6 +726,7 @@ final class DownloadManager {
                 // Retry. Back off (escalating) to ease any rate-limiting, then re-run (ADR-0021).
                 liveProgress[jobID] = nil
                 postProcessing.remove(jobID)
+                recordingSince[jobID] = nil
                 await backoffSleep(jobID: jobID, retryBackoff * (attempt + 1))
                 if cancelRequested.contains(jobID) {
                     finish(jobID: jobID, state: .cancelled, outputPath: nil, error: nil)
@@ -709,6 +770,7 @@ final class DownloadManager {
         activeTasks[jobID] = nil
         liveProgress[jobID] = nil
         postProcessing.remove(jobID)
+        recordingSince[jobID] = nil
         cancelRequested.remove(jobID)
         pauseRequested.remove(jobID)   // a paused job that won the race to a produced file ends here too
         missingFileJobIDs.remove(jobID)   // fresh terminal result supersedes any stale "missing" mark
@@ -734,6 +796,7 @@ final class DownloadManager {
         }
         batchDidResolve(jobID)   // count this terminal job toward the batch bar (ADR-0012)
         endHoldIfQueueIsEmpty()
+        if removeWhenFinished.remove(jobID) != nil { remove(jobID) }
         pump()
     }
 
@@ -742,9 +805,13 @@ final class DownloadManager {
     /// while paused but re-dispatches this job if a fast pause→resume un-paused us before this ran
     /// (otherwise the requeued job would sit idle until the next pump) (ADR-0011).
     private func requeue(jobID: UUID) {
+        if removeWhenFinished.contains(jobID) {
+            return finish(jobID: jobID, state: .cancelled, outputPath: nil, error: nil)
+        }
         activeTasks[jobID] = nil
         liveProgress[jobID] = nil
         postProcessing.remove(jobID)
+        recordingSince[jobID] = nil
         pauseRequested.remove(jobID)
         cancelRequested.remove(jobID)
         missingFileJobIDs.remove(jobID)

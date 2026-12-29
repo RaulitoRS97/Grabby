@@ -25,7 +25,7 @@ Personal use. It is a **wrapper** over `yt-dlp` + `ffmpeg` + `deno`, embedded in
 |---------|--------------|------|
 | `xcodebuild -scheme Grabby -destination 'platform=macOS' build` | Compiles | safe |
 | `xcodebuild -scheme Grabby -destination 'platform=macOS' test` | Tests | safe |
-| `./fetch-binaries.sh` | Downloads yt-dlp (zipapp) + embedded Python + ffmpeg/deno to `Vendor/` (ADR-0015) | **network** (~180 MB) |
+| `./fetch-binaries.sh` | Downloads yt-dlp (zipapp) + embedded Python + ffmpeg/deno to `Vendor/` (ADR-0015). Afterwards, record a real live stream: no test covers ffmpeg over HTTPS (ADR-0025) | **network** (~180 MB) |
 | `./notarize.sh` | Sign + notarize + staple | **network + Apple credentials** |
 
 Do not move past a phase until it compiles cleanly (no errors or concurrency *warnings*).
@@ -34,7 +34,8 @@ Do not move past a phase until it compiles cleanly (no errors or concurrency *wa
 
 ```
 Grabby/
-  GrabbyApp.swift           App entry; ModelContainer; kills child processes on exit (I3)
+  GrabbyApp.swift           App entry; ModelContainer; on exit, kills child processes (I3) and then has the
+                            live recordings saved (ADR-0025)
   ContentView.swift         Main window (NavigationSplitView): filter sidebar (JobFilter),
                             composer, list with search/selection/sections, summary, Dock (ADR-0009),
                             queue pause/resume button (ADR-0011), hold banner + "Retry failed" (ADR-0024);
@@ -61,8 +62,9 @@ Grabby/
   Services/
     ProcessLineStream.swift  Process → AsyncThrowingStream<String> (readabilityHandler; no bytes.lines)
     BinaryLocator.swift       Resolves yt-dlp/ffmpeg/deno (bundle→dev→Application Support) + PATH, incl. the
-                              embedded Python that runs the yt-dlp zipapp; the updater's yt-dlp goes first only
-                              while it is newer than the app's (ADR-0002,0006,0015)
+                              embedded Python that runs the yt-dlp zipapp, and the certificates for ffmpeg; the
+                              updater's yt-dlp goes first only while it is newer than the app's (ADR-0002,0006,
+                              0015,0025)
     YTDLPVersion.swift        Version of a yt-dlp zipapp, read from the file without running it (ADR-0006)
     YTDLPService.swift        actor: fetchMetadata, download, parser, cancellation (I1,I2; ADR-0005);
                               thumbnail → JPEG and retry without SponsorBlock if its API goes down (ADR-0010);
@@ -70,7 +72,10 @@ Grabby/
                               downloads in a per-job sandbox (-P home: + relative -o), promotes the
                               final file to the destination and deletes the sandbox on any outcome (ADR-0016);
                               albumParseMetadata injects the list title as the album tag (ADR-0020);
-                              withClientFallback retries a bot check with the embedded player (ADR-0022)
+                              withClientFallback retries a bot check with the embedded player (ADR-0022);
+                              gives a stopped live recording the time it needs to be finished (ADR-0025)
+    LiveRecording.swift       Live streams can't be downloaded again: marks their sandbox and rescues what was
+                              recorded however the run ends (ADR-0025)
     LibraryStore.swift        Opens the SwiftData library in Grabby's own file; imports a surviving
                               history from the shared default.store by copy (ADR-0023)
     ErrorMessages.swift       yt-dlp stderr → human message
@@ -85,7 +90,8 @@ Grabby/
                               list/channel with /videos→root fallback (ADR-0013); tracks missingFileJobIDs
                               and revalidates via startFileWatching/revalidateMissingFiles (ADR-0019);
                               auto-retries transient download failures (403/429/network) (ADR-0021);
-                              holds the queue when the network is the problem (hold, ADR-0024)
+                              holds the queue when the network is the problem (hold, ADR-0024); completes
+                              a live recording that quitting or a crash cut short (ADR-0025)
     FolderWatcher.swift       nonisolated FSEvents watcher over the download folders → coalesced
                               AsyncStream tick; DownloadManager re-stats finished files on it (ADR-0019)
     Notifier.swift            Local notification on completion
@@ -102,7 +108,8 @@ Grabby/
                              caveat (file is fine, macOS can't read Ogg) (ADR-0014)
     DownloadRow.swift        Queue/history row: thumbnail + live progress + context menu
                              (open/Finder/copy link/retry/remove/move to Trash); "moved or deleted"
-                             state when the file is gone from disk (ADR-0019)
+                             state when the file is gone from disk (ADR-0019); a live recording is
+                             stopped and saved, not cancelled (ADR-0025)
     CachedThumbnail.swift    AsyncImage with in-memory cache (NSCache) for the list rows
     Formatters.swift         Display helpers (bytes, speed, ETA, date)
     SettingsView.swift       Settings: defaults + yt-dlp updater + language picker that relaunches (ADR-0017)
@@ -249,11 +256,27 @@ docs/adr/ docs/invariantes.md docs/documentacion.md
   byte-for-byte alone; an orphan `-wal` or an unusable copy doesn't block the start; the test host never opens
   the real library. Sabotage: open the legacy file as the library, skip `removeStoreFiles`, or rethrow after a
   bad import → fails. (ADR-0023)
+- **Live recordings are never lost** (`LiveRecordingTests`): finishing gets the time it needs while it writes, a
+  second stop or one after the end doesn't abort it, a hung one is killed and saved; a failed run, quitting, a
+  crash, a pause and removing the job all save the recording (only it, not half-converted files, named after what
+  it is) and complete the job, even if the page goes on or fails later; one that can't be moved stays in the
+  sandbox until it can; a stop always ends it, even one that yt-dlp missed; an ordinary download, or one that
+  recorded nothing, still leaves nothing; another video of the page is never taken for the recording. Sabotage:
+  drop the wait, its limit or what it looks at, `.inserted` or `hasEnded` in `cancel`, any of the rescues,
+  `savedRecording`, `unmark`, the name in the marker, `isInside`, the shutdown check in `runDownload` or
+  `deferRemovalOfRecording` → fails. (ADR-0025)
+- **The row of a recording** (`LiveRecordingTests`): it says that it records, not a leftover progress, and that it
+  is finishing, by a stop, a pause or the end of the stream; nothing of it stays after a retry, back in the queue
+  or with the page's next video; a removed one doesn't come back with a pause, nor a stopped one after quitting.
+  Sabotage: drop a condition of `isFinishingRecording`, any reset of `recordingSince`, or a `removeWhenFinished`
+  check (`requeue`, quitting) → fails. (ADR-0025)
 - **The newest yt-dlp runs, the rest comes from the app** (`BinaryLocatorTests`;
   `RealYTDLPOptionsTests.versionReadFromTheFileIsTheReportedOne`): an old updater's copy doesn't outlive a newer
   Grabby; deno/ffmpeg/Python come from the bundle; an unreadable version keeps the updater's copy; a damaged file
   has no version and never crashes. Sabotage: put Application Support first, compare as text or with `>=`, or drop
   the bounds check → fails. (ADR-0006)
+- **ffmpeg knows the system certificates** (`BinaryLocatorTests`): the child environment points it at an existing
+  file with them, unless the user has their own. Sabotage: drop `SSL_CERT_FILE` → fails. (ADR-0025)
 - **Bytecode outside the bundle** (`BinaryLocatorTests`): the child environment points Python's cache at
   `~/Library/Caches`. Sabotage: drop `PYTHONPYCACHEPREFIX` → fails. (ADR-0015)
 - **Album tag from list title** (`YTDLPArgumentsTests.albumOverrideEmitsParseMetadataValue` /
@@ -302,15 +325,16 @@ docs/adr/ docs/invariantes.md docs/documentacion.md
   drop the `state == .completed` filter, remove the `missingFileJobIDs.remove(jobID)` cleanup, drop the
   `!missingFileJobIDs.contains` filter in `trashableJobs`, or remove the sandbox filter → fails. (ADR-0019)
 - **Per-job sandbox download** (`YTDLPArgumentsTests.sandboxIsolatesDownloadViaHomePathAndRelativeOutput`
-  / `homePathEscapesPercentForTemplateSafety` / `promoteFinalMovesOutAndAvoidsNameCollision` /
+  / `homePathIsNotEscaped` / `promoteFinalMovesOutAndAvoidsNameCollision` /
   `promoteFinalKeepsFileInSandboxWhenMoveFails`; `LibraryActionsTests.removeSweepsLeftoverIntermediateDir`
-  / `removeKeepsFinishedFileStrandedInsideSandbox` / `removeSweepsLeftoverWhenOutputPromotedToRealDestination`):
+  / `removeKeepsFinishedFileStrandedInsideSandbox` / `removeSweepsLeftoverWhenOutputPromotedToRealDestination`;
+  `RealYTDLPOptionsTests.worksInTheFolderItIsGiven`):
   the argv carries `-P home:<sandbox>` + a **relative** `-o` (an absolute `-o` would make yt-dlp ignore `--paths`),
-  a single `-P` without `temp:`, with `%`→`%%` in the home (N7, the sole guardian after dropping the absolute `-o`);
+  a single `-P` without `temp:`, and the folder as it is: the real yt-dlp works in that one, also with a `%`;
   `promoteFinal` moves the final file avoiding a " (n)" collision and on a `move` failure returns the file
   **without** moving it (it is not lost); `remove` of a non-active job sweeps an orphaned sandbox **unless** the
   final file remained inside it (failed promotion → only copy), and it does sweep with the final file promoted out.
-  Sabotage: absolute `-o`, remove the `%%` escape, return the target in the `catch`, remove the promotion,
+  Sabotage: absolute `-o`, escape the `%`, return the target in the `catch`, remove the promotion,
   widen the strand guard to `outputPath != nil`, or remove `sweepIntermediates` → fails. (ADR-0016)
 - **`ConstantsDriftTests`**: pins the Table 2 values from the constants (covers a drift *violation*;
   line drift is covered by the resynchronization of refs).

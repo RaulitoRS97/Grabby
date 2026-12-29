@@ -500,7 +500,7 @@ struct ContentView: View {
                 }
                 .tint(manager.isPaused ? .accentColor : nil)
                 .help(manager.isPaused ? String(localized: "Resume the queue")
-                      : String(localized: "Pause the queue (active downloads return to the queue)"))
+                      : String(localized: "Pause the queue (active downloads return to it; live recordings end and are saved)"))
             }
         }
         if updateChecker.updateAvailable {

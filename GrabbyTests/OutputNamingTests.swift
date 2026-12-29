@@ -37,8 +37,6 @@ struct OutputNamingTests {
     }
 
     // MARK: binding — the (relative) output template reads the constant, not a re-inlined literal.
-    // (N7 %-escaping of the destination now lives in YTDLPService.downloadArguments' `-P home:` and is
-    // pinned by YTDLPArgumentsTests.homePathEscapesPercentForTemplateSafety, since `-o` is now relative.)
 
     @Test func filenameTemplateUsesTheConstant() {
         let template = OutputNaming.filenameTemplate()

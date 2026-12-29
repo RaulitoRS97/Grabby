@@ -23,6 +23,15 @@ struct BinaryLocatorTests {
         #expect(environment["PATH"]?.contains(bundle.path) == true)
     }
 
+    /// Without them, the embedded ffmpeg refuses every HTTPS connection and no real live stream can be recorded.
+    @Test func ffmpegIsToldWhereTheSystemCertificatesAre() throws {
+        let locator = BinaryLocator(bundleBinDirectory: nil, overrideDirectory: URL(fileURLWithPath: "/nowhere"), devBinDirectory: nil)
+        let file = try #require(locator.childEnvironment(base: [:])["SSL_CERT_FILE"])
+        #expect(try String(contentsOfFile: file, encoding: .utf8).contains("-----BEGIN CERTIFICATE-----"))
+        // Someone with certificates of their own, like a company's, keeps them.
+        #expect(locator.childEnvironment(base: ["SSL_CERT_FILE": "/own.pem"])["SSL_CERT_FILE"] == "/own.pem")
+    }
+
     // MARK: ADR-0006 — which copy runs
 
     /// An app bundle and an Application Support folder, as they are after installing a new Grabby.

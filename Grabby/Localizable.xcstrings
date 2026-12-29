@@ -3947,40 +3947,6 @@
         }
       }
     },
-    "Pause the queue (active downloads return to the queue)": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Warteschlange pausieren (aktive Downloads kehren in die Warteschlange zurück)"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pausar la cola (las descargas activas vuelven a la cola)"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mettre la file en pause (les téléchargements actifs retournent dans la file)"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Metti in pausa la coda (i download attivi tornano in coda)"
-          }
-        },
-        "pt": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pausar a fila (os downloads ativos voltam para a fila)"
-          }
-        }
-      }
-    },
     "Paused": {
       "localizations": {
         "de": {
@@ -6497,6 +6463,142 @@
           "stringUnit": {
             "state": "translated",
             "value": "Repetir as falhadas"
+          }
+        }
+      }
+    },
+    "Recording live": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live-Aufnahme läuft"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grabando en directo"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enregistrement en direct"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Registrazione in diretta"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A gravar em direto"
+          }
+        }
+      }
+    },
+    "Finishing the recording…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aufnahme wird abgeschlossen…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminando la grabación…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finalisation de l’enregistrement…"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completamento della registrazione…"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A terminar a gravação…"
+          }
+        }
+      }
+    },
+    "Stop and save the recording": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aufnahme beenden und sichern"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parar y guardar la grabación"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arrêter et conserver l’enregistrement"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interrompi e salva la registrazione"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parar e guardar a gravação"
+          }
+        }
+      }
+    },
+    "Pause the queue (active downloads return to it; live recordings end and are saved)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warteschlange pausieren (aktive Downloads kehren in sie zurück; Live-Aufnahmen werden beendet und gesichert)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pausar la cola (las descargas activas vuelven a ella; las grabaciones en directo terminan y se guardan)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mettre la file en pause (les téléchargements actifs y retournent ; les enregistrements en direct se terminent et sont conservés)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metti in pausa la coda (i download attivi vi tornano; le registrazioni in diretta terminano e vengono salvate)"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pausar a fila (os downloads ativos voltam para ela; as gravações em direto terminam e são guardadas)"
           }
         }
       }

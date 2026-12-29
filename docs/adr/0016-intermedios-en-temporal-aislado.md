@@ -57,6 +57,10 @@ nothing in the user's folder. That is why `home` (everything in the sandbox) ins
 - A `.grabby-tmp` (hidden, empty) is left in the destination between downloads; harmless. A crash leaves a
   subdir until the job is retried (it is deleted before recreating) or removed from the list (`remove`
   sweeps it).
+- **Correction (2026-12-29)**: up to and including 1.0.1, a `%` in the folder was escaped to `%%`, as in a template. yt-dlp takes
+  `-P` as it is, so it worked in another folder (`100%% Live`), left it behind, and nothing Grabby looks for in
+  the sandbox was there. Known limit: it does expand variables, so a folder named like an existing one (`$HOME`)
+  has the same problem, and there is no way to escape it.
 - **Discarded** alternative: leave the intermediates in the destination and *glob* by `[id]` on failure.
   Fragile (matching, "Title" scheme) and it dirties the folder during the download.
 - **Discarded** alternative: the system temp dir (`/var/folders`). It breaks same-volume if the destination
@@ -66,16 +70,15 @@ nothing in the user's folder. That is why `home` (everything in the sandbox) ins
 
 - `YTDLPArgumentsTests.sandboxIsolatesDownloadViaHomePathAndRelativeOutput`: the argv carries
   `-P home:<sandbox>` and a **relative** `-o` (an absolute `-o` would make yt-dlp ignore `--paths`), a single
-  `-P`, with no `temp:`. `homePathEscapesPercentForTemplateSafety`: a `%` in the destination folder travels
-  escaped to `%%` in `-P home:` (N7) — the sole guardian of the escape now that the `-o` is relative and the
-  absolute builder is gone. `promoteFinalMovesOutAndAvoidsNameCollision`: `promoteFinal` moves the final file
-  and, on a duplicate name, leaves it as " (1)" without overwriting; `promoteFinalKeepsFileInSandboxWhenMoveFails`:
-  if the `move` fails, it returns the file **without** moving it (the only copy is not lost).
+  `-P`, with no `temp:`. `homePathIsNotEscaped` and `RealYTDLPOptionsTests.worksInTheFolderItIsGiven`: the real
+  yt-dlp works in the very folder it is given, also with a `%`. `promoteFinalMovesOutAndAvoidsNameCollision`:
+  `promoteFinal` moves the final file and, on a duplicate name, leaves it as " (1)" without overwriting;
+  `promoteFinalKeepsFileInSandboxWhenMoveFails`: if the `move` fails, it returns the file **without** moving it (the only copy is not lost).
 - `LibraryActionsTests.removeSweepsLeftoverIntermediateDir`: `remove` of a non-active job deletes an orphaned
   sandbox from disk. `removeKeepsFinishedFileStrandedInsideSandbox`: if a pathological promotion left the
   final file **inside** the sandbox, `remove` does NOT sweep it (it is the only copy). `removeSweepsLeftoverWhenOutputPromotedToRealDestination`:
   with the final file promoted **out**, `remove` does sweep the orphaned sandbox. Sabotage: use an absolute
-  `-o` (yt-dlp ignores `-P`), drop the `%%` escape, return the target in the `catch` of `promoteFinal`, drop
+  `-o` (yt-dlp ignores `-P`), escape the `%`, return the target in the `catch` of `promoteFinal`, drop
   the promotion, widen the strand guard to `outputPath != nil`, or drop `sweepIntermediates` → it trips.
 
 ## Code
@@ -91,3 +94,5 @@ then exits with an error, or with none at all. Grabby had already promoted that 
 left the complete one next to it as "(1)". Downloads now pass `--abort-on-unavailable-fragments`, and
 "fragment N not found" is retried as transient (ADR-0021). Trade-off: a video with a fragment missing for good
 fails, after its retries, instead of arriving with a hole in it.
+
+A live recording is the exception to "leaves nothing behind": see [0025](0025-live-recordings-are-never-thrown-away.md).

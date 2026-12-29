@@ -36,7 +36,7 @@ round-trip simulation of `to_action`/`field_to_template`/`format_to_regex`):
   **ending in a backslash** (e.g. "Mixtape\") can't make yt-dlp read the separator as escaped and abort
   the whole-list download. yt-dlp only un-escapes `\:` (never `\\`), so escaping the backslash itself
   does not round-trip — the trailing sentinel is the fix.
-- `%`→`%%`: a literal percent inside an output template (the same escape as the `-P home:` path, N7).
+- `%`→`%%`: a literal percent inside an output template.
 - `:`→`\:`: the `FROM:TO` parser splits on the first **un**escaped colon.
 
 ## Consequences

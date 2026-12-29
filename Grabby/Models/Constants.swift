@@ -76,8 +76,8 @@ nonisolated enum Constants {
 
     /// Seconds between each tier of the cancel escalation: SIGINT → (this) → SIGTERM → (this) →
     /// SIGKILL. yt-dlp normally exits on SIGINT (cleaning up partial files); if it ignores SIGINT and
-    /// SIGTERM, the slot is freed within ~2× this interval when the child is force-killed. Lower =
-    /// snappier recovery, higher = more cleanup time before each escalation.
+    /// SIGTERM, the slot is freed within ~2× this interval when the child is force-killed (a live recording gets
+    /// `recordingStallSeconds` first). Lower = snappier recovery, higher = more cleanup time before each escalation.
     static let cancelEscalationSeconds = 5
 
     /// FSEvents coalescing latency (seconds) for the download-folder watcher (`FolderWatcher`, ADR-0019).
@@ -110,4 +110,10 @@ nonisolated enum Constants {
     /// blocked network, a video that merely can't be embedded fails with the same message while the rest
     /// download fine. Lower = fewer lost videos but false stops; higher = more failures before stopping.
     static let networkFailuresBeforeHold = 3
+
+    /// How long (seconds) yt-dlp may go without writing while it finishes a stopped live recording before Grabby
+    /// gives up on it and saves the file as it is (ADR-0025). While it writes there is no limit: finishing several
+    /// hours of video takes minutes. Lower = a hung yt-dlp frees its slot sooner; higher = more patience with
+    /// a slow or sleeping external disk.
+    static let recordingStallSeconds = 60
 }

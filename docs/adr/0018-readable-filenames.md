@@ -46,8 +46,7 @@ defaults — not by `--restrict-filenames`, which only added ASCII/shell portabi
 - `YTDLPArgumentsTests.downloadArgumentsKeepReadableFilenames`: the download argv carries **no**
   `--restrict-filenames`. Sabotage: re-add the flag → trips.
 - Path safety stays guarded by `sandboxIsolatesDownloadViaHomePathAndRelativeOutput` (the `-o` is relative,
-  inside `-P home:`), and `homePathEscapesPercentForTemplateSafety` (N7). The byte cap stays guarded by
-  `OutputNamingTests`.
+  inside `-P home:`). The byte cap stays guarded by `OutputNamingTests`.
 
 ## Code
 

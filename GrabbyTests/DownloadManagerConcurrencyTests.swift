@@ -69,7 +69,14 @@ final class FakeYTDLPService: YTDLPServicing {
             status: status, downloadedBytes: 1, totalBytes: 2, speedBytesPerSecond: nil, etaSeconds: nil)))
     }
 
+    /// Test control: push any event into a live download.
+    func emit(_ event: DownloadEvent, jobID: UUID) { continuations[jobID]?.yield(event) }
+
+    /// When false, a cancel is only a request, like stopping a live recording: the test ends the stream.
+    var cancelEndsTheStream = true
+
     func cancel(jobID: UUID) async {
+        guard cancelEndsTheStream else { return }
         continuations[jobID]?.finish(throwing: CancellationError())
         continuations[jobID] = nil
     }

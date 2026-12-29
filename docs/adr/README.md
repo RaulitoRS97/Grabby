@@ -54,3 +54,4 @@ code does, it belongs in `CLAUDE.md` or a changelog: **it is not an ADR**.
 | [0022](0022-embedded-player-fallback-on-bot-check.md) | Fall back to YouTube's embedded player on a bot check | Accepted |
 | [0023](0023-library-in-its-own-store-file.md) | The library lives in its own store file | Accepted |
 | [0024](0024-queue-holds-on-network-failures.md) | The queue holds itself when the network is the problem | Accepted |
+| [0025](0025-live-recordings-are-never-thrown-away.md) | Live recordings are never thrown away | Accepted |

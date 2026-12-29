@@ -22,6 +22,8 @@ pausing.
   again.
 - If an active download **manages to produce the file**, winning the race against the SIGINT, it stays
   `.completed` (it's neither re-downloaded nor orphaned — same T3 rule as cancel).
+- **Note**: a live recording is the exception to all of this. The pause ends it and it is saved, which can take
+  minutes ([0025](0025-live-recordings-are-never-thrown-away.md)).
 
 ## Consequences
 

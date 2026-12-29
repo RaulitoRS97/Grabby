@@ -73,8 +73,8 @@ struct RealYTDLPOptionsTests {
         #expect(YTDLPVersion(zipApp: ytdlp) != nil)
     }
 
-    /// The version the real yt-dlp picks from a saved video description, for the quality Grabby asks for.
-    private static func pickedSize(from sizes: [(Int, Int)], quality: VideoQuality, allowAV1VP9: Bool) async throws -> String {
+    /// What the real yt-dlp prints about a saved video description with these sizes, without downloading it.
+    private static func answer(about sizes: [(Int, Int)], _ arguments: [String]) async throws -> String {
         let formats = sizes.map { width, height in
             #"{"format_id":"\#(width)","url":"http://localhost/v","ext":"mp4","vcodec":"avc1.640028","acodec":"none","width":\#(width),"height":\#(height)}"#
         } + [#"{"format_id":"140","url":"http://localhost/a","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2"}"#]
@@ -83,17 +83,33 @@ struct RealYTDLPOptionsTests {
             .write(to: info)
         defer { try? FileManager.default.removeItem(at: info) }
 
-        let request = DownloadRequest(url: "u", quality: quality, allowAV1VP9: allowAV1VP9,
-                                      destinationDirectory: FileManager.default.temporaryDirectory)
         let locator = BinaryLocator.standard()
         let process = ProcessLineStream(
             executableURL: try #require(locator.resolvedYTDLPURL),
-            arguments: ["--ignore-config", "--load-info-json", info.path, "--simulate",
-                        "--print", "%(width)sx%(height)s",
-                        "-f", request.formatSelector, "-S", try #require(request.sortOrder)],
+            arguments: ["--ignore-config", "--load-info-json", info.path, "--simulate"] + arguments,
             environment: locator.childEnvironment())
         return try await process.runCollectingOutput(timeout: .seconds(30), timeoutError: { CancellationError() })
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The version it picks for the quality Grabby asks for.
+    private static func pickedSize(from sizes: [(Int, Int)], quality: VideoQuality, allowAV1VP9: Bool) async throws -> String {
+        let request = DownloadRequest(url: "u", quality: quality, allowAV1VP9: allowAV1VP9,
+                                      destinationDirectory: FileManager.default.temporaryDirectory)
+        return try await answer(about: sizes, ["--print", "%(width)sx%(height)s",
+                                               "-f", request.formatSelector, "-S", try #require(request.sortOrder)])
+    }
+
+    /// It must work in the very folder Grabby looks at, whatever its name: with another one, it left a stray
+    /// folder behind and the recording of a live stream couldn't be saved (ADR-0016).
+    @Test(.enabled(if: BinaryLocator.standard().resolvedYTDLPURL != nil),
+          arguments: ["100% Live", "50%% off", "%(title)s %d", "Año [x] & 'y'"])
+    func worksInTheFolderItIsGiven(name: String) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: name, directoryHint: .isDirectory)
+        let request = DownloadRequest(url: "u", destinationDirectory: folder)
+        let file = try await Self.answer(about: [(1920, 1080)], ["--print", "filename"]
+            + YTDLPService.downloadArguments(request: request, ffmpegDirectory: nil))
+        #expect(file == folder.path(percentEncoded: false) + "t [x].mp4")
     }
 
     /// What the user gets for a quality, decided by yt-dlp itself: a vertical video used to come out at
