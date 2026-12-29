@@ -61,6 +61,18 @@ struct RealYTDLPOptionsTests {
         }
     }
 
+    /// Grabby reads the version from inside the file; it must be the one yt-dlp itself reports (ADR-0006).
+    @Test(.enabled(if: BinaryLocator.standard().resolvedYTDLPURL != nil))
+    func versionReadFromTheFileIsTheReportedOne() async throws {
+        let locator = BinaryLocator.standard()
+        let ytdlp = try #require(locator.resolvedYTDLPURL)
+        let process = ProcessLineStream(executableURL: ytdlp, arguments: ["--version"],
+                                        environment: locator.childEnvironment())
+        let reported = try await process.runCollectingOutput(timeout: .seconds(30), timeoutError: { CancellationError() })
+        #expect(YTDLPVersion(zipApp: ytdlp) == YTDLPVersion(reported.trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(YTDLPVersion(zipApp: ytdlp) != nil)
+    }
+
     /// The version the real yt-dlp picks from a saved video description, for the quality Grabby asks for.
     private static func pickedSize(from sizes: [(Int, Int)], quality: VideoQuality, allowAV1VP9: Bool) async throws -> String {
         let formats = sizes.map { width, height in

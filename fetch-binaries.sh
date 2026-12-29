@@ -30,6 +30,20 @@ log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# These files end up signed with the author's Developer ID and run on users' Macs, so each one is checked
+# against its published SHA-256 before it reaches Vendor/: a missing checksum stops the script just like a
+# wrong one (I4). The Python packages are the exception: pip checks those against PyPI's own hashes.
+# Usage: verify_sha256 <file> <expected hash> <name>
+verify_sha256() {
+  local actual
+  [ -n "$2" ] || die "no published checksum for $3; refusing to use it"
+  actual="$(shasum -a 256 "$1" | awk '{print $1}')"
+  [ "$2" = "$actual" ] || die "$3 checksum mismatch (expected $2, got $actual)"
+  ok "$3 SHA256 verified"
+}
+# First token of a `<hash>  <file>` checksum file; empty when it couldn't be downloaded.
+published_sha256() { awk '{print $1; exit}' "$1" 2>/dev/null || true; }
+
 require() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
 require curl
 require unzip
@@ -46,18 +60,15 @@ require python3   # build-time only: parses the python-build-standalone release 
 # ---------------------------------------------------------------------------
 log "Downloading yt-dlp (zipapp) + SHA2-256SUMS…"
 curl -fSL --retry 3 --connect-timeout 30 \
-  "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" -o "$VENDOR_DIR/yt-dlp"
+  "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" -o "$TMP_DIR/yt-dlp"
 curl -fSL --retry 3 --connect-timeout 30 \
   "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS" -o "$TMP_DIR/ytdlp.sums"
 # The zipapp asset is literally named `yt-dlp` (last token of its SHA2-256SUMS line). Same checksum
 # the in-app updater verifies at runtime (invariant I4).
 YTDLP_EXPECTED="$(awk '$2=="yt-dlp"{print $1; exit}' "$TMP_DIR/ytdlp.sums")"
-[ -n "$YTDLP_EXPECTED" ] || die "couldn't find the yt-dlp zipapp checksum in SHA2-256SUMS"
-YTDLP_ACTUAL="$(shasum -a 256 "$VENDOR_DIR/yt-dlp" | awk '{print $1}')"
-[ "$YTDLP_EXPECTED" = "$YTDLP_ACTUAL" ] \
-  || die "yt-dlp zipapp checksum mismatch (expected $YTDLP_EXPECTED, got $YTDLP_ACTUAL)"
+verify_sha256 "$TMP_DIR/yt-dlp" "$YTDLP_EXPECTED" "yt-dlp zipapp"
+cp "$TMP_DIR/yt-dlp" "$VENDOR_DIR/yt-dlp"
 chmod +x "$VENDOR_DIR/yt-dlp"
-ok "yt-dlp zipapp downloaded + SHA256 verified"
 
 # ---------------------------------------------------------------------------
 # 1b) Embedded Python  (python-build-standalone, CPython 3.12 arm64 "install_only")
@@ -86,17 +97,10 @@ EOF
 [ -n "$PBS_URL" ] || die "couldn't find a CPython 3.12 arm64 install_only asset"
 log "Downloading Python: $PBS_NAME"
 curl -fSL --retry 3 --connect-timeout 30 "$PBS_URL" -o "$TMP_DIR/python.tar.gz"
-if [ -n "$PBS_SUMS_URL" ]; then
-  curl -fSL --retry 3 --connect-timeout 30 "$PBS_SUMS_URL" -o "$TMP_DIR/python.sums" || true
-  PY_EXPECTED="$(awk -v f="$PBS_NAME" '$2==f{print $1; exit}' "$TMP_DIR/python.sums" 2>/dev/null || true)"
-  if [ -n "$PY_EXPECTED" ]; then
-    PY_ACTUAL="$(shasum -a 256 "$TMP_DIR/python.tar.gz" | awk '{print $1}')"
-    [ "$PY_EXPECTED" = "$PY_ACTUAL" ] || die "Python tarball checksum mismatch (expected $PY_EXPECTED, got $PY_ACTUAL)"
-    ok "Python tarball SHA256 verified"
-  else
-    printf '\033[1;33mwarn:\033[0m Python checksum line not found; skipping verification\n'
-  fi
-fi
+[ -n "$PBS_SUMS_URL" ] || die "no SHA256SUMS in the python-build-standalone release"
+curl -fSL --retry 3 --connect-timeout 30 "$PBS_SUMS_URL" -o "$TMP_DIR/python.sums"
+PY_EXPECTED="$(awk -v f="$PBS_NAME" '$2==f{print $1; exit}' "$TMP_DIR/python.sums")"
+verify_sha256 "$TMP_DIR/python.tar.gz" "$PY_EXPECTED" "Python tarball"
 rm -rf "$VENDOR_DIR/python"
 tar xzf "$TMP_DIR/python.tar.gz" -C "$VENDOR_DIR"   # extracts to Vendor/python/
 [ -x "$VENDOR_DIR/python/bin/python3" ] || die "Python extraction failed (no python/bin/python3)"
@@ -117,6 +121,10 @@ log "Downloading deno (deno-aarch64-apple-darwin.zip, latest release)…"
 curl -fSL --retry 3 --connect-timeout 30 \
   "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip" \
   -o "$TMP_DIR/deno.zip"
+curl -fSL --retry 3 --connect-timeout 30 \
+  "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip.sha256sum" \
+  -o "$TMP_DIR/deno.zip.sha256sum" || true
+verify_sha256 "$TMP_DIR/deno.zip" "$(published_sha256 "$TMP_DIR/deno.zip.sha256sum")" "deno.zip"
 unzip -oq "$TMP_DIR/deno.zip" -d "$TMP_DIR/deno"
 # The zip contains a single executable named `deno`.
 find "$TMP_DIR/deno" -name deno -type f -exec cp {} "$VENDOR_DIR/deno" \;
@@ -154,16 +162,7 @@ done
 log "Downloading ffmpeg: $FF_PATH"
 curl -fSL --retry 3 --connect-timeout 30 "$MR_BASE/$FF_PATH"        -o "$TMP_DIR/ffmpeg.zip"
 curl -fSL --retry 3 --connect-timeout 30 "$MR_BASE/$FF_PATH.sha256" -o "$TMP_DIR/ffmpeg.zip.sha256" || true
-
-if [ -s "$TMP_DIR/ffmpeg.zip.sha256" ]; then
-  # The .sha256 file is `<hash>  ffmpeg.zip`; the hash is the first token.
-  EXPECTED="$(awk '{print $1; exit}' "$TMP_DIR/ffmpeg.zip.sha256")"
-  ACTUAL="$(shasum -a 256 "$TMP_DIR/ffmpeg.zip" | awk '{print $1}')"
-  [ "$EXPECTED" = "$ACTUAL" ] || die "ffmpeg.zip checksum mismatch (expected $EXPECTED, got $ACTUAL)"
-  ok "ffmpeg.zip SHA256 verified"
-else
-  printf '\033[1;33mwarn:\033[0m no .sha256 published; skipping checksum verification\n'
-fi
+verify_sha256 "$TMP_DIR/ffmpeg.zip" "$(published_sha256 "$TMP_DIR/ffmpeg.zip.sha256")" "ffmpeg.zip"
 
 unzip -oq "$TMP_DIR/ffmpeg.zip" -d "$TMP_DIR/ffmpeg"
 find "$TMP_DIR/ffmpeg" -name ffmpeg -type f -exec cp {} "$VENDOR_DIR/ffmpeg" \;
@@ -176,14 +175,7 @@ FFPROBE_PATH="${FF_PATH%ffmpeg.zip}ffprobe.zip"
 log "Downloading ffprobe: $FFPROBE_PATH"
 curl -fSL --retry 3 --connect-timeout 30 "$MR_BASE/$FFPROBE_PATH"        -o "$TMP_DIR/ffprobe.zip"
 curl -fSL --retry 3 --connect-timeout 30 "$MR_BASE/$FFPROBE_PATH.sha256" -o "$TMP_DIR/ffprobe.zip.sha256" || true
-if [ -s "$TMP_DIR/ffprobe.zip.sha256" ]; then
-  EXPECTED="$(awk '{print $1; exit}' "$TMP_DIR/ffprobe.zip.sha256")"
-  ACTUAL="$(shasum -a 256 "$TMP_DIR/ffprobe.zip" | awk '{print $1}')"
-  [ "$EXPECTED" = "$ACTUAL" ] || die "ffprobe.zip checksum mismatch (expected $EXPECTED, got $ACTUAL)"
-  ok "ffprobe.zip SHA256 verified"
-else
-  printf '\033[1;33mwarn:\033[0m no .sha256 for ffprobe; skipping checksum verification\n'
-fi
+verify_sha256 "$TMP_DIR/ffprobe.zip" "$(published_sha256 "$TMP_DIR/ffprobe.zip.sha256")" "ffprobe.zip"
 unzip -oq "$TMP_DIR/ffprobe.zip" -d "$TMP_DIR/ffprobe"
 find "$TMP_DIR/ffprobe" -name ffprobe -type f -exec cp {} "$VENDOR_DIR/ffprobe" \;
 chmod +x "$VENDOR_DIR/ffprobe"
