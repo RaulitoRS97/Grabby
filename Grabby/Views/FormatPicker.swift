@@ -36,7 +36,9 @@ struct FormatPicker: View {
     @ViewBuilder private var extras: some View {
         DisclosureGroup("More options") {
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Embed cover art", isOn: $composer.embedThumbnail)
+                if composer.kind == .video || composer.audioFormat.supportsCoverArt {
+                    Toggle("Embed cover art", isOn: $composer.embedThumbnail)
+                }
                 Toggle("Embed metadata and chapters", isOn: $composer.embedMetadata)
                 if composer.kind == .video {
                     Toggle("Download subtitles", isOn: $composer.downloadSubtitles)
@@ -125,9 +127,16 @@ struct FormatPicker: View {
             } else if composer.audioFormat.isLossless {
                 Text("Lossless").font(.caption).foregroundStyle(.secondary)
             } else {
-                // Opus/M4A: yt-dlp copies YouTube's native stream, so there's no bitrate to choose.
-                Text("Original quality (copy without re-encoding)")
-                    .font(.caption).foregroundStyle(.secondary)
+                // Opus/M4A: yt-dlp copies YouTube's native stream, so there's no bitrate to choose —
+                // when the video has that stream, which a list or batch can't tell in advance.
+                Group {
+                    switch metadata?.canCopyAudio(as: composer.audioFormat) {
+                    case true?: Text("Original quality (copy without re-encoding)")
+                    case false?: Text("Re-encoded (this video has no audio in this format)")
+                    case nil: Text("Original quality when the video offers this format")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
         }

@@ -75,6 +75,11 @@ nonisolated struct DownloadRequest: Sendable, Hashable {
 
 nonisolated extension DownloadRequest {
 
+    /// Whether cover art is wanted AND the output format can hold it.
+    var embedsCoverArt: Bool {
+        embedThumbnail && (kind == .video || audioFormat.supportsCoverArt)
+    }
+
     /// yt-dlp `-f` format selector.
     ///
     /// Video (ADR-0004):
@@ -85,16 +90,21 @@ nonisolated extension DownloadRequest {
     /// instead of re-encoding — Opus → the opus stream, M4A → the AAC stream (itag 140). Each ends in
     /// `/ba/b` so a rare video lacking the native codec still downloads. MP3/FLAC/WAV take best audio
     /// (re-encoded/wrapped by the post-processing flags).
-    var formatSelector: String {
+    ///
+    /// The embedded player (ADR-0022) has no audio-only streams, so a bare `/b` would fetch the full
+    /// 1080p60 video just to extract its audio. There, audio falls back to the smallest muxed streams
+    /// that still carry full-quality AAC: 93 (360p HLS), then 18 (360p MP4).
+    func formatSelector(for client: PlayerClient) -> String {
         switch kind {
         case .audio:
+            let anyAudio = client == .embedded ? "ba/93/18/b" : "ba/b"
             switch audioFormat {
             case .opus:
-                return "ba[acodec=opus]/ba/b"
+                return "ba[acodec=opus]/\(anyAudio)"
             case .m4a:
-                return "ba[ext=m4a]/ba[acodec~='^(aac|mp4a)']/140/ba/b"
+                return "ba[ext=m4a]/ba[acodec~='^(aac|mp4a)']/140/\(anyAudio)"
             case .mp3, .flac, .wav:
-                return "ba/b"
+                return anyAudio
             }
         case .video:
             let h = quality.maxHeight
@@ -106,6 +116,8 @@ nonisolated extension DownloadRequest {
             }
         }
     }
+
+    var formatSelector: String { formatSelector(for: .standard) }
 
     /// yt-dlp `-S` sort order. `nil` for audio (the selector already picks best audio).
     /// For compat video, `vcodec:h264` makes the sorter prefer avc1 over av01/vp9 among ties.
@@ -133,7 +145,11 @@ nonisolated extension DownloadRequest {
             }
             return args
         case .video:
-            return ["--merge-output-format", videoContainer.rawValue]
+            var args = ["--merge-output-format", videoContainer.rawValue]
+            // --merge-output-format only acts when separate streams are merged. A single muxed stream
+            // (all the embedded player has) would stay an MP4 although MKV was chosen.
+            if videoContainer == .mkv { args += ["--remux-video", "mkv"] }
+            return args
         }
     }
 }

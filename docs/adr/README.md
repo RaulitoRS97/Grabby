@@ -51,3 +51,5 @@ code does, it belongs in `CLAUDE.md` or a changelog: **it is not an ADR**.
 | [0019](0019-detect-externally-deleted-downloads.md) | Detect externally-deleted downloads (FSEvents watcher + revalidation) | Accepted |
 | [0020](0020-album-tag-from-playlist-title.md) | Album tag from the playlist/channel title (injected literal) | Accepted |
 | [0021](0021-automatic-retry-transient-failures.md) | Automatic retry of transient download failures (403/429/network) | Accepted |
+| [0022](0022-embedded-player-fallback-on-bot-check.md) | Fall back to YouTube's embedded player on a bot check | Accepted |
+| [0023](0023-library-in-its-own-store-file.md) | The library lives in its own store file | Accepted |

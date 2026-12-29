@@ -53,6 +53,10 @@ nonisolated enum AudioFormat: String, Codable, CaseIterable, Sendable, Identifia
     /// Lossless formats are stored at full quality, so the bitrate setting doesn't apply.
     var isLossless: Bool { self == .flac || self == .wav }
 
+    /// Whether the container can hold cover art. WAV can't, and yt-dlp treats `--embed-thumbnail` on it
+    /// as a fatal error AFTER downloading, so the flag must not be sent at all.
+    var supportsCoverArt: Bool { self != .wav }
+
     /// Whether the user's bitrate selection actually applies. Only a format that is ALWAYS re-encoded
     /// to a lossy codec honors `--audio-quality`: MP3. Opus and M4A copy YouTube's native stream (the
     /// `-f` selector prefers the matching native codec, so yt-dlp does a stream copy and ignores any

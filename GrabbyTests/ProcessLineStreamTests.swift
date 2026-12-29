@@ -214,4 +214,18 @@ struct ProcessLineStreamTests {
             guard case .launchFailed = error else { Issue.record("expected .launchFailed, got \(error)"); return }
         }
     }
+
+    /// I3: once the app's teardown began, no new child may start — it would outlive Grabby.
+    @Test func nothingIsLaunchedAfterTeardownBegan() async throws {
+        let marker = FileManager.default.temporaryDirectory.appending(path: "grabby-late-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let registry = ChildProcessRegistry()
+        registry.terminateAll()
+        #expect(!registry.register(1))
+        let stream = ProcessLineStream(executableURL: URL(fileURLWithPath: "/usr/bin/touch"),
+                                       arguments: [marker.path], environment: [:], registry: registry)
+        stream.run()
+        await #expect(throws: CancellationError.self) { for try await _ in stream.lines {} }
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
 }

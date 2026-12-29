@@ -79,10 +79,18 @@ nonisolated struct BinaryLocator: Sendable {
         return (dirs + [base]).joined(separator: ":")
     }
 
-    /// The child-process environment: inherits the current one and prepends our PATH.
+    /// Where the embedded Python keeps its compiled bytecode. By default it writes `.pyc` files next to
+    /// the sources, i.e. INSIDE the signed app, which invalidates its signature on first use (ADR-0015).
+    static var pythonCacheDirectory: URL {
+        URL.cachesDirectory.appending(path: "com.raul.Grabby/pycache", directoryHint: .isDirectory)
+    }
+
+    /// The child-process environment: inherits the current one, prepends our PATH and keeps Python's
+    /// bytecode out of the app bundle.
     func childEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = base
         env["PATH"] = pathValue(base: base["PATH"] ?? "/usr/bin:/bin")
+        env["PYTHONPYCACHEPREFIX"] = Self.pythonCacheDirectory.path(percentEncoded: false)
         return env
     }
 }

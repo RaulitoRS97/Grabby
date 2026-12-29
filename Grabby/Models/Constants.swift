@@ -98,4 +98,10 @@ nonisolated enum Constants {
     /// so repeated rate-limiting gets progressively more breathing room. Short enough not to stall the
     /// queue for long, long enough to let a 429 cool down.
     static let automaticRetryBackoffSeconds = 3
+
+    /// How long (seconds) Grabby remembers that YouTube bot-checked this network and goes straight to
+    /// the embedded player (ADR-0022). Without the memory every item of a playlist would first send a
+    /// request that is known to fail, from an address YouTube already distrusts. Longer = fewer doomed
+    /// requests; shorter = back to full quality (above 1080p, native Opus) sooner once the block lifts.
+    static let botCheckMemorySeconds = 1800
 }

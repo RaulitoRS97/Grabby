@@ -22,6 +22,9 @@ nonisolated struct VideoMetadata: Decodable, Sendable, Identifiable, Hashable {
     let uploadDate: String?
     let webpageURL: String?
     let formats: [Format]
+    /// Set by the service, not decoded: the embedded player answered (ADR-0022), so `formats` lacks
+    /// everything above 1080p and every audio-only stream the video may really have.
+    var isFromEmbeddedPlayer = false
 
     enum CodingKeys: String, CodingKey {
         case id, title, duration
@@ -108,6 +111,23 @@ nonisolated extension VideoMetadata {
         formats
             .filter { !$0.hasVideo && ($0.acodec ?? "none") != "none" }
             .max { ($0.abr ?? $0.tbr ?? 0) < ($1.abr ?? $1.tbr ?? 0) }
+    }
+
+    /// Whether yt-dlp can copy `format`'s audio without re-encoding it (ADR-0014), or nil when the
+    /// source doesn't say which codecs it has. Mirrors the `-f` selectors: they pick an audio-only
+    /// stream when there is one, and a muxed one otherwise (all the embedded player has, ADR-0022).
+    func canCopyAudio(as format: AudioFormat) -> Bool? {
+        let audible = formats.filter { ($0.acodec ?? "none") != "none" }
+        guard !audible.isEmpty else { return nil }
+        let audioOnly = audible.filter { !$0.hasVideo }
+        func has(_ codecs: [String], in pool: [Format]) -> Bool {
+            pool.contains { candidate in codecs.contains { (candidate.acodec ?? "").hasPrefix($0) } }
+        }
+        switch format {
+        case .opus: return has(["opus"], in: audioOnly)
+        case .m4a: return has(["mp4a", "aac"], in: audioOnly.isEmpty ? audible : audioOnly)
+        case .mp3, .flac, .wav: return false
+        }
     }
 
     /// Best video format at or below `maxHeight`, preferring H.264 when `preferH264`.

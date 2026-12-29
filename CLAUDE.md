@@ -51,6 +51,7 @@ Grabby/
                             channel → /videos tab with fallback to the bare root (ADR-0013)
     DownloadProgress.swift   DownloadProgress / DownloadEvent (Sendable, cross the actor)
     OutputNaming.swift       -o template + byte-wise truncation of the title (outputFilenameMaxTitleBytes)
+    PlayerClient.swift       Which YouTube player yt-dlp impersonates: standard or embedded (ADR-0022)
     Enums.swift              DownloadKind, VideoQuality, AudioFormat, VideoContainer, DownloadState
     Preferences.swift        Settings (folder, concurrency, defaults, app language) in UserDefaults,
                             @Observable; appLanguage writes/clears AppleLanguages (ADR-0017)
@@ -65,7 +66,10 @@ Grabby/
                               isTransientDownloadFailure classifies 403/429/network for auto-retry (ADR-0021);
                               downloads in a per-job sandbox (-P home: + relative -o), promotes the
                               final file to the destination and deletes the sandbox on any outcome (ADR-0016);
-                              albumParseMetadata injects the list title as the album tag (ADR-0020)
+                              albumParseMetadata injects the list title as the album tag (ADR-0020);
+                              withClientFallback retries a bot check with the embedded player (ADR-0022)
+    LibraryStore.swift        Opens the SwiftData library in Grabby's own file; imports a surviving
+                              history from the shared default.store by copy (ADR-0023)
     ErrorMessages.swift       yt-dlp stderr → human message
     BinaryUpdater.swift       yt-dlp updater: downloads the zipapp and verifies its checksum (I4) +
                               zipapp format (I5) before activating (ADR-0006,0015)
@@ -204,6 +208,29 @@ docs/adr/ docs/invariantes.md docs/documentacion.md
   (Opus `ba[acodec=opus]/ba/b`, M4A `ba[ext=m4a]/ba[acodec~='^(aac|mp4a)']/140/ba/b` with its regex
   intact, rest `ba/b`); MP3 carries `--audio-quality <bitrate>K` and Opus/M4A/FLAC/WAV do **not**. Sabotage:
   revert to `ba/b` for M4A, or pass `--audio-quality` to a copy format → fails. (ADR-0014)
+- **Real option parser** (`RealYTDLPOptionsTests`): every argv shape Grabby builds is handed to the real
+  yt-dlp, offline; it must reach the URL, not die on an option. Skipped where no yt-dlp is installed.
+  Sabotage: add an invented flag (`--no-keep-subs`) → fails.
+- **WAV without cover art** (`OutputExtrasTests.wavNeverAsksForCoverArt`): WAV can't hold cover art and yt-dlp
+  makes that fatal after downloading. Sabotage: drop `supportsCoverArt` from `embedsCoverArt` → fails.
+- **Bot-check fallback** (`BotCheckFallbackTests`): a bot check runs the embedded player once, for metadata and
+  downloads; a known block goes straight to it until its memory expires or a standard run succeeds; other
+  errors and other sites never do; a cancel during the first run prevents the second; embedded audio takes
+  `93/18` before full video. While blocked, an embedded-only failure still tries the standard clients, a
+  delivered file is never fetched twice, and an older success doesn't erase a newer block. Sabotage: drop the
+  second attempt, the memory, the `isBotCheck` test before the transient one, `stopRequested`,
+  `mayBeClientSpecific`, `producedFile` or `knownBefore` → fails. (ADR-0022)
+- **Reduced metadata isn't cached** (`LibraryActionsTests.reducedMetadataFromABlockedNetworkIsNotCached`):
+  sabotage: cache every result → the video stays at 1080p after the block lifts → fails. (ADR-0022)
+- **No launch after teardown** (`ProcessLineStreamTests.nothingIsLaunchedAfterTeardownBegan`): sabotage: drop the
+  `shuttingDown` checks → fails. (I3)
+- **Library in its own file** (`LibraryStoreTests`): another program opening `default.store` doesn't touch the
+  history; a surviving one is imported once, by copy; a foreign or corrupt file is ignored and left
+  byte-for-byte alone; an orphan `-wal` or an unusable copy doesn't block the start; the test host never opens
+  the real library. Sabotage: open the legacy file as the library, skip `removeStoreFiles`, or rethrow after a
+  bad import → fails. (ADR-0023)
+- **Bytecode outside the bundle** (`BinaryLocatorTests`): the child environment points Python's cache at
+  `~/Library/Caches`. Sabotage: drop `PYTHONPYCACHEPREFIX` → fails. (ADR-0015)
 - **Album tag from list title** (`YTDLPArgumentsTests.albumOverrideEmitsParseMetadataValue` /
   `albumParseMetadataEscapesAndForcesLiteral` / `noAlbumArgumentWithoutOverride` /
   `…WhenMetadataEmbeddingOff`; `ComposerManagerStateTests.playlistItemsStampAlbumWithListTitle` /

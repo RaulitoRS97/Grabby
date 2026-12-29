@@ -5885,40 +5885,6 @@
         }
       }
     },
-    "YouTube is asking Grabby to prove it's not a bot. Wait a moment and try again.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "YouTube verlangt von Grabby den Nachweis, kein Bot zu sein. Warte einen Moment und versuche es erneut."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "YouTube está pidiendo a Grabby que demuestre que no es un bot. Espera un poco y vuelve a intentarlo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "YouTube demande à Grabby de prouver qu'il n'est pas un robot. Patiente un instant et réessaie."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "YouTube chiede a Grabby di dimostrare di non essere un bot. Aspetta un momento e riprova."
-          }
-        },
-        "pt": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O YouTube está a pedir ao Grabby que prove que não é um bot. Espera um pouco e tenta novamente."
-          }
-        }
-      }
-    },
     "YouTube is rate-limiting downloads. Wait a few minutes and try again.": {
       "localizations": {
         "de": {
@@ -6259,6 +6225,108 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld vídeos"
+          }
+        }
+      }
+    },
+    "Re-encoded (this video has no audio in this format)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neu kodiert (dieses Video hat keinen Ton in diesem Format)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recodificado (este vídeo no tiene audio en este formato)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réencodé (cette vidéo n'a pas d'audio dans ce format)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ricodificato (questo video non ha audio in questo formato)"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recodificado (este vídeo não tem áudio neste formato)"
+          }
+        }
+      }
+    },
+    "YouTube is blocking this network as a bot. Try another one (such as your phone's hotspot) or try again later.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "YouTube blockiert dieses Netzwerk als Bot. Versuche ein anderes (z. B. den Handy-Hotspot) oder später noch einmal."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "YouTube bloquea esta red como si fuera un bot. Prueba con otra (por ejemplo, la del móvil) o inténtalo más tarde."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "YouTube bloque ce réseau, pris pour un robot. Essaie un autre réseau (partage de connexion) ou réessaie plus tard."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "YouTube blocca questa rete come se fosse un bot. Provane un'altra (es. l'hotspot del telefono) o riprova più tardi."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O YouTube bloqueia esta rede como se fosse um bot. Experimenta outra (ex.: a do telemóvel) ou tenta mais tarde."
+          }
+        }
+      }
+    },
+    "Original quality when the video offers this format": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Originalqualität, wenn das Video dieses Format bietet"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Calidad original si el vídeo ofrece este formato"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qualité d'origine si la vidéo propose ce format"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qualità originale se il video offre questo formato"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qualidade original se o vídeo oferecer este formato"
           }
         }
       }

@@ -11,11 +11,21 @@ import Foundation
 
 nonisolated enum ErrorMessages {
 
+    /// Shown when YouTube's bot check left no way through. Keep every translation under ~120 characters:
+    /// the download row shows two lines, and the advice comes last.
+    static let botCheck = String(localized: "YouTube is blocking this network as a bot. Try another one (such as your phone's hotspot) or try again later.")
+
+    /// Whether yt-dlp hit YouTube's "Sign in to confirm you’re not a bot" check. Matched around the
+    /// apostrophe, which has been both curly and straight.
+    static func isBotCheck(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        return lower.contains("sign in to confirm you") && lower.contains("not a bot")
+    }
+
     /// (case-insensitive needle, human message). First match wins, so order from specific to broad.
     private static let table: [(needle: String, message: String)] = [
         ("no supported javascript runtime", String(localized: "Grabby's JavaScript runtime (Deno) is missing, so YouTube can't be decoded. Reinstall the app.")),
         ("sign in to confirm your age",     String(localized: "This video is age-restricted and can't be downloaded without signing in.")),
-        ("sign in to confirm you’re not a bot", String(localized: "YouTube is asking Grabby to prove it's not a bot. Wait a moment and try again.")),
         ("drm protected",                   String(localized: "This video is DRM-protected (Netflix, Prime Video, Disney+…) and can't be downloaded.")),
         ("private video",                   String(localized: "This is a private video and can't be downloaded.")),
         ("members-only",                    String(localized: "This video is members-only and can't be downloaded.")),
@@ -43,6 +53,7 @@ nonisolated enum ErrorMessages {
 
     /// Returns a human message for the given stderr, or `nil` if nothing matched.
     static func humanMessage(forStderr stderr: String) -> String? {
+        if isBotCheck(stderr) { return botCheck }
         let lower = stderr.lowercased()
         for entry in table where lower.contains(entry.needle) {
             return entry.message

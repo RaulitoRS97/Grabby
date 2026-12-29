@@ -40,14 +40,28 @@ nonisolated final class ChildProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var pids: Set<pid_t> = []
 
-    func register(_ pid: pid_t) { lock.withLock { _ = pids.insert(pid) } }
+    /// Set once teardown began. The app's actors keep running while it waits, so without this a child
+    /// launched after the snapshot below (e.g. the second client of ADR-0022) would outlive Grabby.
+    private var shuttingDown = false
+
+    var isShuttingDown: Bool { lock.withLock { shuttingDown } }
+
+    /// Returns false when teardown already began: the caller must kill the child itself.
+    @discardableResult
+    func register(_ pid: pid_t) -> Bool {
+        lock.withLock {
+            guard !shuttingDown else { return false }
+            pids.insert(pid)
+            return true
+        }
+    }
     func unregister(_ pid: pid_t) { lock.withLock { _ = pids.remove(pid) } }
 
     /// SIGTERM every live child **and its descendants**. yt-dlp spawns ffmpeg/deno as grandchildren
     /// that aren't registered here; killing only the direct pid would reparent them to launchd and
     /// leave them running after Grabby quits (I3 / N6). Called from app teardown.
     func terminateAll() {
-        let snapshot = lock.withLock { pids }
+        let snapshot = lock.withLock { shuttingDown = true; return pids }
         var trees: [(pid: pid_t, start: UInt64, descendants: [Descendant])] = []
         for pid in snapshot where pid > 0 {
             guard let start = Self.startTime(of: pid) else { continue }
@@ -153,7 +167,12 @@ nonisolated final class ProcessLineStream: @unchecked Sendable {
     /// us tell a requested interrupt apart from a crash (uncaught SIGSEGV/SIGBUS/OOM kill).
     private var userInterrupted = false
 
-    init(executableURL: URL, arguments: [String], environment: [String: String]) {
+    /// Injectable so tests can simulate the app's teardown without ending the shared registry's life.
+    private let registry: ChildProcessRegistry
+
+    init(executableURL: URL, arguments: [String], environment: [String: String],
+         registry: ChildProcessRegistry = .shared) {
+        self.registry = registry
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
@@ -210,7 +229,7 @@ nonisolated final class ProcessLineStream: @unchecked Sendable {
                 // window before run() registers it doesn't strand a dead PID (unregister only if we
                 // actually registered; a not-yet-registered exit flips exitOutcome so run() skips it).
                 if registered {
-                    ChildProcessRegistry.shared.unregister(proc.processIdentifier)
+                    registry.unregister(proc.processIdentifier)
                     registered = false
                 }
                 if proc.terminationReason == .uncaughtSignal {
@@ -234,16 +253,18 @@ nonisolated final class ProcessLineStream: @unchecked Sendable {
     /// Launch the child. If launching fails, the stream finishes with `ProcessError.launchFailed`
     /// (so the consumer learns on its first iteration).
     func run() {
+        // The app is quitting: launch nothing (I3).
+        guard !registry.isShuttingDown else { return abandon(throwing: CancellationError()) }
         do {
             try process.run()
-            lock.withLock {
+            let refused = lock.withLock { () -> Bool in
                 // Skip registration if the child already exited (its termination handler ran first) —
                 // registering then would insert an already-dead PID that nothing ever removes.
-                if exitOutcome == nil {
-                    ChildProcessRegistry.shared.register(process.processIdentifier)
-                    registered = true
-                }
+                guard exitOutcome == nil else { return false }
+                registered = registry.register(process.processIdentifier)
+                return !registered
             }
+            if refused { abandon(throwing: CancellationError()) }   // teardown began during the launch
         } catch {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil

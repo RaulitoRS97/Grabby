@@ -35,6 +35,16 @@ struct OutputExtrasTests {
             .contains("--convert-thumbnails"))
     }
 
+    @Test func wavNeverAsksForCoverArt() {
+        // WAV can't hold cover art and yt-dlp fails the whole job over it, after downloading.
+        for format in AudioFormat.allCases {
+            let a = args(DownloadRequest(url: "u", kind: .audio, audioFormat: format,
+                                         destinationDirectory: Self.tmp, embedThumbnail: true))
+            #expect(a.contains("--embed-thumbnail") == (format != .wav))
+            #expect(a.contains("--convert-thumbnails") == (format != .wav))
+        }
+    }
+
     @Test func togglesOffOmitTheFlags() {
         let request = DownloadRequest(url: "u", destinationDirectory: Self.tmp,
                                       embedThumbnail: false, embedMetadata: false)

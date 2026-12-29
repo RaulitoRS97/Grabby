@@ -72,3 +72,8 @@ to ~9 s. An app-teardown cancellation leaves the job `.downloading` so it resume
 `YTDLPError.transientDownloadError`), `Grabby/Services/DownloadManager.swift` (`run` retry branch,
 injected `retryBackoff`), `Grabby/Services/ErrorMessages.swift` (clearer 403 message),
 `Grabby/Models/Constants.swift`.
+
+## Note (2026-12-28)
+
+A bot check ("Sign in to confirm you're not a bot") is never transient, even when a 429 accompanies it. It has
+its own case and its own fallback: see [0022](0022-embedded-player-fallback-on-bot-check.md).

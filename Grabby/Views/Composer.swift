@@ -51,6 +51,13 @@ final class Composer {
     /// Session cache of analyzed video metadata, keyed by normalized URL, so re-analyzing a link
     /// (e.g. pasting it again, or revisiting one) returns instantly with no probe/spinner.
     @ObservationIgnored private var metadataCache: [String: VideoMetadata] = [:]
+
+    /// Cache a result unless it is the reduced one a bot-checked network gets (ADR-0022): that would
+    /// keep the video at 1080p for the whole session, long after the block lifted.
+    private func remember(_ result: VideoMetadata, for url: String) {
+        if !result.isFromEmbeddedPlayer { metadataCache[url] = result }
+    }
+
     /// A YouTube link found on the clipboard that the user can add with one tap.
     var clipboardSuggestion: String?
     private var lastDismissedClipboard: String?
@@ -167,7 +174,7 @@ final class Composer {
                 let url = YouTubeURL.normalized(raw)
                 let result = try await manager.fetchMetadata(url: url)
                 guard trimmedURL == raw else { return }   // URL edited during await — discard (N9)
-                metadataCache[url] = result
+                remember(result, for: url)
                 applyMetadata(result, url: url, raw: raw, using: manager)
             } else if YouTubeURL.isPlaylistOrChannel(from: raw) {
                 // A channel enumerates via its /videos tab, falling back to the bare root (ADR-0013).
@@ -183,7 +190,7 @@ final class Composer {
                 let url = YouTubeURL.normalized(raw)
                 let result = try await manager.fetchMetadata(url: url)
                 guard trimmedURL == raw else { return }   // URL edited during await — discard (N9)
-                metadataCache[url] = result
+                remember(result, for: url)
                 applyMetadata(result, url: url, raw: raw, using: manager)
             }
         } catch {

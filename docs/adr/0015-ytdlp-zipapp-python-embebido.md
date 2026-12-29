@@ -86,3 +86,12 @@ I4 fails; accept an error page (no shebang/ZIP) → I5 fails.
 `Grabby/Services/BinaryUpdater.swift` (`assetName`, `looksLikeZipApp`), `Grabby/Services/BinaryLocator.swift`
 (`pythonBinDirectories`, PATH), `fetch-binaries.sh` (zipapp + python-build-standalone),
 `Scripts/sign-helpers.sh` (signing of the Python tree).
+
+## Note (2026-12-28) — bytecode must stay out of the bundle
+
+By default Python writes `.pyc` files next to its sources, i.e. inside the signed app. The shipped ones are
+stale (copying resets the source timestamps), so the first yt-dlp launch rewrote ~400 sealed files and
+`codesign`/`spctl` then rejected the notarized app. `BinaryLocator.childEnvironment` now sets
+`PYTHONPYCACHEPREFIX` to `~/Library/Caches/com.raul.Grabby/pycache`. Discarded: `PYTHONDONTWRITEBYTECODE=1`,
+which also protects the signature but recompiles on every launch (~1 s instead of ~0.5 s). Guarded by
+`BinaryLocatorTests`.
