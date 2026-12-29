@@ -13,7 +13,7 @@ import Foundation
 nonisolated struct DownloadRequest: Sendable, Hashable {
     var url: String
     var kind: DownloadKind
-    /// Max video height. Ignored for `.audio`.
+    /// Max video resolution. Ignored for `.audio`.
     var quality: VideoQuality
     /// ADR-0004 toggle: when false, restrict to H.264 (`avc1`) for QuickTime compatibility; when
     /// true, allow AV1/VP9 so 1440p/2160p are reachable (may not play in QuickTime).
@@ -83,9 +83,11 @@ nonisolated extension DownloadRequest {
     /// yt-dlp `-f` format selector.
     ///
     /// Video (ADR-0004):
-    ///  - compat (H.264): best avc1 video at/below the height + best m4a audio, muxed; fall back to
-    ///    a muxed avc1 stream, then any stream at the height, then anything.
-    ///  - allow AV1/VP9: best video at/below the height + best audio; no codec restriction.
+    ///  - compat (H.264): avc1 video + best m4a audio, muxed; fall back to a muxed avc1 stream, then
+    ///    to anything.
+    ///  - allow AV1/VP9: any video + best audio; no codec restriction.
+    /// The resolution limit is NOT here but in `sortOrder`: a `[height<=N]` filter reads a vertical
+    /// 1080x1920 video as "1920p" and delivers 480x854 for 1080p.
     /// Audio (ADR-0014): prefer YouTube's NATIVE stream for the chosen codec so yt-dlp COPIES it
     /// instead of re-encoding — Opus → the opus stream, M4A → the AAC stream (itag 140). Each ends in
     /// `/ba/b` so a rare video lacking the native codec still downloads. MP3/FLAC/WAV take best audio
@@ -107,26 +109,22 @@ nonisolated extension DownloadRequest {
                 return anyAudio
             }
         case .video:
-            let h = quality.maxHeight
-            if allowAV1VP9 {
-                return "bv*[height<=\(h)]+ba/b[height<=\(h)]/b"
-            } else {
-                return "bv*[vcodec^=avc1][height<=\(h)]+ba[ext=m4a]/"
-                     + "b[vcodec^=avc1][height<=\(h)]/b[height<=\(h)]/b"
-            }
+            return allowAV1VP9 ? "bv*+ba/b" : "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/b"
         }
     }
 
     var formatSelector: String { formatSelector(for: .standard) }
 
     /// yt-dlp `-S` sort order. `nil` for audio (the selector already picks best audio).
-    /// For compat video, `vcodec:h264` makes the sorter prefer avc1 over av01/vp9 among ties.
+    /// `res:N` is the quality limit, on the shorter side: the best version up to N or, if every one is
+    /// larger, the smallest. For compat video, `vcodec:h264` prefers avc1 over av01/vp9 in the fallback.
     var sortOrder: String? {
         switch kind {
         case .audio:
             return nil
         case .video:
-            return allowAV1VP9 ? "res,fps,vcodec,hdr,acodec" : "vcodec:h264,res,acodec:m4a"
+            let limit = "res:\(quality.maxHeight)"
+            return allowAV1VP9 ? "\(limit),fps,vcodec,hdr,acodec" : "vcodec:h264,\(limit),acodec:m4a"
         }
     }
 

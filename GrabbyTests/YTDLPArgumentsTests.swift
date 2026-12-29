@@ -185,17 +185,15 @@ struct YTDLPArgumentsTests {
     @Test func compatModeRestrictsToAvc1() {
         let request = DownloadRequest(url: "u", kind: .video, quality: .p1080,
                                       allowAV1VP9: false, destinationDirectory: Self.tmp)
-        #expect(request.formatSelector.contains("vcodec^=avc1"))
-        #expect(request.formatSelector.contains("height<=1080"))
-        #expect(request.sortOrder == "vcodec:h264,res,acodec:m4a")
+        #expect(request.formatSelector == "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/b")
+        #expect(request.sortOrder == "vcodec:h264,res:1080,acodec:m4a")
     }
 
     @Test func fourKModeDropsCodecFilter() {
         let request = DownloadRequest(url: "u", kind: .video, quality: .p2160,
                                       allowAV1VP9: true, destinationDirectory: Self.tmp)
-        #expect(!request.formatSelector.contains("avc1"))
-        #expect(request.formatSelector.contains("height<=2160"))
-        #expect(request.sortOrder == "res,fps,vcodec,hdr,acodec")
+        #expect(request.formatSelector == "bv*+ba/b")
+        #expect(request.sortOrder == "res:2160,fps,vcodec,hdr,acodec")
     }
 
     @Test func audioUsesMp3PostProcessing() {
@@ -260,6 +258,14 @@ struct YTDLPArgumentsTests {
         #expect(YTDLPService.mapDownloadError(other) != .sponsorBlockUnavailable)
     }
 
+    // MARK: ADR-0016 — a truncated file is never delivered as finished
+
+    @Test func missingFragmentsAbortTheDownload() {
+        let args = YTDLPService.downloadArguments(
+            request: DownloadRequest(url: "u", destinationDirectory: Self.tmp), ffmpegDirectory: nil)
+        #expect(args.contains("--abort-on-unavailable-fragments"))
+    }
+
     // MARK: ADR-0021 — transient vs permanent download failures (drives the auto-retry)
 
     @Test func transientDownloadFailuresAreClassified() {
@@ -269,7 +275,8 @@ struct YTDLPArgumentsTests {
                        "ERROR: [download] Connection reset by peer",
                        "ERROR: The read operation timed out",
                        "ERROR: Unable to download webpage: <urlopen error [Errno 51] Network is unreachable>",
-                       "ERROR: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided>"] {
+                       "ERROR: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided>",
+                       "ERROR: fragment 7 not found, unable to continue"] {
             #expect(YTDLPService.isTransientDownloadFailure(stderr), "should retry: \(stderr)")
         }
         // Permanent → never retried (would only waste attempts).

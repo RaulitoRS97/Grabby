@@ -36,8 +36,9 @@ Do not move past a phase until it compiles cleanly (no errors or concurrency *wa
 Grabby/
   GrabbyApp.swift           App entry; ModelContainer; kills child processes on exit (I3)
   ContentView.swift         Main window (NavigationSplitView): filter sidebar (JobFilter),
-                            composer, list with search/selection/sections, summary, Dock (ADR-0009)
-                            and queue pause/resume button (ADR-0011)
+                            composer, list with search/selection/sections, summary, Dock (ADR-0009),
+                            queue pause/resume button (ADR-0011), hold banner + "Retry failed" (ADR-0024);
+                            passes Settings changes to the Composer live
   Grabby.entitlements       Hardened Runtime + network; no app-sandbox (ADR-0003)
   Models/
     DownloadJob.swift        @Model: persistent history/queue (SwiftData)
@@ -81,13 +82,15 @@ Grabby/
                               batch for the global bar (ADR-0012); fetchPlaylistOrChannel enumerates
                               list/channel with /videos→root fallback (ADR-0013); tracks missingFileJobIDs
                               and revalidates via startFileWatching/revalidateMissingFiles (ADR-0019);
-                              auto-retries transient download failures (403/429/network) (ADR-0021)
+                              auto-retries transient download failures (403/429/network) (ADR-0021);
+                              holds the queue when the network is the problem (hold, ADR-0024)
     FolderWatcher.swift       nonisolated FSEvents watcher over the download folders → coalesced
                               AsyncStream tick; DownloadManager re-stats finished files on it (ADR-0019)
     Notifier.swift            Local notification on completion
     DockProgress.swift        Progress bar + badge on the Dock icon (AppKit; called by ContentView)
   Views/
-    Composer.swift           @Observable: state of "add download" (analyze URL + options); metadata cache
+    Composer.swift           @Observable: state of "add download" (analyze URL + options); quality derived from
+                             what the user wants + what the video has; metadata cache
                              + instant thumbnail + isEnqueuing guard (anti double-download);
                              if the video belongs to a list, it enumerates it eagerly (playlistMembership) to
                              preview it before "download the whole list" (T1 guards)
@@ -222,6 +225,21 @@ docs/adr/ docs/invariantes.md docs/documentacion.md
   `mayBeClientSpecific`, `producedFile` or `knownBefore` → fails. (ADR-0022)
 - **Reduced metadata isn't cached** (`LibraryActionsTests.reducedMetadataFromABlockedNetworkIsNotCached`):
   sabotage: cache every result → the video stays at 1080p after the block lifts → fails. (ADR-0022)
+- **Quality is the shorter side** (`RealYTDLPOptionsTests.qualityMeansTheShorterSide`; `MetadataEstimationTests`):
+  the real yt-dlp picks 1080x1920 and 1920x798 for 1080p and still limits a horizontal video. Sabotage: go back
+  to `[height<=N]`, drop the `:N`, or round the picker down → fails. (ADR-0004)
+- **Wanted quality vs offered quality** (`ComposerManagerStateTests`): a 480p video doesn't lower its list, the
+  next one or a batch (not even one typed after its link); a picked quality stays, and picking back the
+  default's one undoes it. Sabotage: build lists from `currentOptions`, or drop `isBatch` in `urlText` → fails.
+- **Settings reach the open window** (`ComposerManagerStateTests.aChangedDefault…` / `everyDefaultReaches…`): only
+  the default that changed is applied. Sabotage: apply them all, or forget one → fails.
+- **Queue on hold** (`QueueHoldTests`): `networkFailuresBeforeHold` refusals in a row stop the queue with one
+  notification; a success or an emptied queue restarts the count; errors about the video or another site don't
+  count (and are still announced); a session limit stops at once and keeps the job; no network keeps the queue and
+  its return continues it, unless paused; active downloads aren't interrupted; an emptied queue is never left on
+  hold. Sabotage: drop any of those conditions → fails. (ADR-0024)
+- **No truncated deliveries** (`YTDLPArgumentsTests.missingFragmentsAbortTheDownload`): sabotage: drop
+  `--abort-on-unavailable-fragments` → fails. (ADR-0016)
 - **No launch after teardown** (`ProcessLineStreamTests.nothingIsLaunchedAfterTeardownBegan`): sabotage: drop the
   `shuttingDown` checks → fails. (I3)
 - **Library in its own file** (`LibraryStoreTests`): another program opening `default.store` doesn't touch the

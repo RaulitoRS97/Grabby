@@ -84,8 +84,8 @@ nonisolated enum VideoContainer: String, Codable, CaseIterable, Sendable, Identi
     }
 }
 
-/// Target video quality, expressed as a maximum height in pixels. Values mirror
-/// `Constants.videoHeights`.
+/// Target video quality: the "1080" of "1080p". It measures the SHORTER side of the picture, which is the
+/// height only when the video is horizontal (ADR-0004). Values mirror `Constants.videoHeights`.
 nonisolated enum VideoQuality: Int, Codable, CaseIterable, Sendable, Identifiable {
     case p480 = 480
     case p720 = 720
@@ -95,7 +95,7 @@ nonisolated enum VideoQuality: Int, Codable, CaseIterable, Sendable, Identifiabl
 
     var id: Int { rawValue }
 
-    /// Maximum height passed to yt-dlp's `[height<=N]` filter.
+    /// Limit passed to yt-dlp's `res:N` sort key, in pixels of the shorter side.
     var maxHeight: Int { rawValue }
 
     var displayName: String { String(localized: "\(rawValue)p") }

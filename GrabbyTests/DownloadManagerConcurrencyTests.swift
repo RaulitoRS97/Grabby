@@ -35,6 +35,7 @@ final class FakeYTDLPService: YTDLPServicing {
 
     /// Number of downloads currently open.
     var inFlight: Int { continuations.count }
+    func isInFlight(_ jobID: UUID) -> Bool { continuations[jobID] != nil }
 
     /// When true, the first attempt (skipSponsorBlock == false) fails with `.sponsorBlockUnavailable`;
     /// the retry (skipSponsorBlock == true) opens a normal stream. Pins the SponsorBlock retry path.
@@ -126,6 +127,8 @@ final class RecordingNotifier: DownloadNotifying {
     var failed: [String] = []
     func notifyCompleted(title: String) async { completed.append(title) }
     func notifyFailed(title: String, message: String) async { failed.append(message) }
+    var held: [String] = []
+    func notifyQueueHeld(message: String) async { held.append(message) }
 }
 
 @MainActor

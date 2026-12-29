@@ -76,4 +76,5 @@ injected `retryBackoff`), `Grabby/Services/ErrorMessages.swift` (clearer 403 mes
 ## Note (2026-12-28)
 
 A bot check ("Sign in to confirm you're not a bot") is never transient, even when a 429 accompanies it. It has
-its own case and its own fallback: see [0022](0022-embedded-player-fallback-on-bot-check.md).
+its own case and its own fallback: see [0022](0022-embedded-player-fallback-on-bot-check.md). When the retries
+run out on several videos in a row the queue holds itself: see [0024](0024-queue-holds-on-network-failures.md).

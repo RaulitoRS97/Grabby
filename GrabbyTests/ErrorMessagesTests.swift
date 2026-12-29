@@ -46,6 +46,16 @@ struct ErrorMessagesTests {
         #expect(ErrorMessages.humanMessage(forStderr: "   \n  \n") == nil)
     }
 
+    /// YouTube puts "Video unavailable" in the same sentence, which used to win and make the rest of a
+    /// long playlist look deleted (ADR-0024).
+    @Test func sessionRateLimitIsNotAnUnavailableVideo() {
+        let stderr = "ERROR: [youtube] x: Video unavailable. This content isn't available, try again later. "
+            + "The current session has been rate-limited by YouTube for up to an hour."
+        #expect(ErrorMessages.humanMessage(forStderr: stderr) == ErrorMessages.rateLimited)
+        #expect(YTDLPService.mapDownloadError(.terminated(code: 1, stderr: stderr)) == .rateLimited)
+        #expect(YTDLPService.mapMetadataError(.terminated(code: 1, stderr: stderr)) == .rateLimited)
+    }
+
     @Test func mapsGeoAndUpcomingPatterns() {
         #expect(ErrorMessages.humanMessage(forStderr: "ERROR: The uploader has not made this video available in your country")
             == String(localized: "This video is geo-restricted and isn't available in your region."))

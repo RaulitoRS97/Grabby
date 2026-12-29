@@ -60,9 +60,7 @@ struct FormatPicker: View {
     }
 
     private var availableQualities: [VideoQuality] {
-        guard let maxHeight = metadata?.maxAvailableHeight else { return VideoQuality.allCases }
-        let filtered = VideoQuality.allCases.filter { $0.maxHeight <= maxHeight }
-        return filtered.isEmpty ? [VideoQuality.allCases[0]] : filtered
+        metadata?.availableQualities ?? VideoQuality.allCases
     }
 
     private func qualityLabel(_ quality: VideoQuality) -> String {

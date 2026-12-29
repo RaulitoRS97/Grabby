@@ -42,7 +42,7 @@ nonisolated enum Constants {
     /// Default MP3 bitrate (kbps) — transparent enough for most listening, half the size of 320.
     static let defaultAudioBitrateKbps = 192
 
-    /// Video heights offered in the quality picker (px).
+    /// Video resolutions offered in the quality picker (px of the shorter side, ADR-0004).
     static let videoHeights = [480, 720, 1080, 1440, 2160]
 
     /// Fragments downloaded concurrently per download for DASH/HLS streams (yt-dlp `-N`). Higher is
@@ -53,8 +53,8 @@ nonisolated enum Constants {
     /// Per-fragment download retries for DASH/HLS streams (yt-dlp `--fragment-retries`). yt-dlp's default
     /// is 10; on a flaky non-mainstream HLS source a single transient fragment failure aborts the whole
     /// (often multi-GB) download. 50 rides out those blips. Deliberately NOT `infinite`: a permanently-dead
-    /// fragment should fail the job cleanly (so it can be retried/abandoned) rather than hang forever. We do
-    /// NOT pass `--skip-unavailable-fragments`, which would silently produce a gappy/corrupt "completed" file.
+    /// fragment should fail the job cleanly (so it can be retried/abandoned) rather than hang forever. Goes
+    /// with `--abort-on-unavailable-fragments`: by default yt-dlp skips the fragment and delivers a gappy file.
     static let fragmentRetries = 50
 
     /// Maximum number of items enumerated from a playlist/channel (yt-dlp `--playlist-end`). 1000
@@ -104,4 +104,10 @@ nonisolated enum Constants {
     /// request that is known to fail, from an address YouTube already distrusts. Longer = fewer doomed
     /// requests; shorter = back to full quality (above 1080p, native Opus) sooner once the block lifts.
     static let botCheckMemorySeconds = 1800
+
+    /// How many YouTube downloads in a row may fail because of the NETWORK (bot check, 403/429 or no
+    /// connection after every retry) before the queue holds itself (ADR-0024). One is not enough: on a
+    /// blocked network, a video that merely can't be embedded fails with the same message while the rest
+    /// download fine. Lower = fewer lost videos but false stops; higher = more failures before stopping.
+    static let networkFailuresBeforeHold = 3
 }

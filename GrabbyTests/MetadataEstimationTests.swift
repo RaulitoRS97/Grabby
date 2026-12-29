@@ -47,10 +47,10 @@ struct MetadataEstimationTests {
         #expect(m.formats.count == 5)
     }
 
-    @Test func availableHeightsAndMax() throws {
+    @Test func availableResolutionsAndMax() throws {
         let m = try decoded()
-        #expect(m.availableHeights == [1440, 1080, 360])
-        #expect(m.maxAvailableHeight == 1440)
+        #expect(m.availableResolutions == [1440, 1080, 360])
+        #expect(m.maxAvailableResolution == 1440)
     }
 
     @Test func bestVideoPrefersH264WhenAvailable() throws {
@@ -84,6 +84,38 @@ struct MetadataEstimationTests {
         #expect(m.estimatedVideoBytes(maxHeight: 360, preferH264: true) == 7_500_000)
     }
 
+    // MARK: ADR-0004 — "1080p" is the shorter side, so vertical and widescreen videos keep their quality
+
+    private func metadata(sizes: [(width: Int, height: Int)]) throws -> VideoMetadata {
+        let formats = sizes.map {
+            #"{"format_id":"\#($0.width)x\#($0.height)","vcodec":"avc1","acodec":"mp4a","width":\#($0.width),"height":\#($0.height),"filesize":\#($0.width)}"#
+        }
+        return try YTDLPService.decodeMetadata(from: #"{"id":"x","title":"t","formats":[\#(formats.joined(separator: ","))]}"#)
+    }
+
+    @Test func verticalVideoIsMeasuredByItsShorterSide() throws {
+        let short = try metadata(sizes: [(480, 854), (720, 1280), (1080, 1920)])
+        #expect(short.maxAvailableResolution == 1080)
+        #expect(short.availableQualities == [.p480, .p720, .p1080])
+        #expect(short.estimatedVideoBytes(maxHeight: 1080, preferH264: true) == 1080)
+        #expect(short.estimatedVideoBytes(maxHeight: 720, preferH264: true) == 720)
+    }
+
+    @Test func widescreenVideoOffersTheStepThatReachesItsBestVersion() throws {
+        let trailer = try metadata(sizes: [(854, 354), (1280, 532), (1920, 798)])
+        #expect(trailer.availableQualities == [.p480, .p720, .p1080])   // not capped at 720 by 798 < 1080
+        #expect(trailer.estimatedVideoBytes(maxHeight: 1080, preferH264: true) == 1920)
+    }
+
+    @Test func offeredQualitiesAtTheEdges() throws {
+        #expect(try metadata(sizes: [(640, 360)]).availableQualities == [.p480])
+        #expect(try metadata(sizes: [(1280, 720)]).availableQualities == [.p480, .p720])
+        #expect(try metadata(sizes: [(7680, 4320)]).availableQualities == VideoQuality.allCases)
+        #expect(try metadata(sizes: []).availableQualities == VideoQuality.allCases)   // unknown
+        // Every version is larger than asked: yt-dlp takes the smallest, and so does the estimate.
+        #expect(try metadata(sizes: [(1920, 1080), (2560, 1440)]).estimatedVideoBytes(maxHeight: 480, preferH264: true) == 1920)
+    }
+
     // MARK: M2 — a near-Int.max filesize in both video and audio must NOT trap the sum.
 
     @Test func sizeEstimateDoesNotOverflowOnHugeFilesizes() throws {
@@ -106,7 +138,7 @@ struct MetadataEstimationTests {
         // the friendly "no downloadable formats" message can surface later), not throw.
         let m = try YTDLPService.decodeMetadata(from: #"{"id":"x","title":"No Formats","webpage_url":"https://youtu.be/x"}"#)
         #expect(m.formats.isEmpty)
-        #expect(m.maxAvailableHeight == nil)
+        #expect(m.maxAvailableResolution == nil)
         #expect(m.title == "No Formats")
     }
 }

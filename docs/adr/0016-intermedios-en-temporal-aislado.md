@@ -83,3 +83,11 @@ nothing in the user's folder. That is why `home` (everything in the sandbox) ins
 `Grabby/Models/OutputNaming.swift` (relative `filenameTemplate`), `Grabby/Services/YTDLPService.swift`
 (`intermediateDirectory`, `-P home:` + relative `-o`, `promoteFinal`/`uniqueDestination`, lifecycle
 in `download`), `Grabby/Services/DownloadManager.swift` (`sweepIntermediates` only if non-active).
+
+## Note (2026-12-29) — a truncated file is not a finished one
+
+By default yt-dlp skips the HLS/DASH fragments it can't get, reports the truncated file as finished and only
+then exits with an error, or with none at all. Grabby had already promoted that file, and the automatic retry
+left the complete one next to it as "(1)". Downloads now pass `--abort-on-unavailable-fragments`, and
+"fragment N not found" is retried as transient (ADR-0021). Trade-off: a video with a fragment missing for good
+fails, after its retries, instead of arriving with a hole in it.

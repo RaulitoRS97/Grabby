@@ -193,7 +193,7 @@ struct LibraryActionsTests {
 
         fake.stubMetadata = meta(height: 2160)   // the block lifted
         await composer.analyze(using: manager)
-        #expect(composer.metadata?.maxAvailableHeight == 2160)
+        #expect(composer.metadata?.maxAvailableResolution == 2160)
     }
 
     // MARK: M4 — moveToTrash failure path: file present but un-trashable → KEEP the row

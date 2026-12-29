@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Network
 import Observation
 import SwiftData
 
@@ -16,12 +17,24 @@ import SwiftData
 protocol DownloadNotifying: Sendable {
     func notifyCompleted(title: String) async
     func notifyFailed(title: String, message: String) async
+    /// The queue stopped by itself; replaces one failure notification per remaining video.
+    func notifyQueueHeld(message: String) async
 }
 
 /// No-op default used in tests and before the notifier is wired.
 struct NoopNotifier: DownloadNotifying {
     func notifyCompleted(title: String) async {}
     func notifyFailed(title: String, message: String) async {}
+    func notifyQueueHeld(message: String) async {}
+}
+
+/// Why the queue stopped starting downloads by itself (ADR-0024).
+enum QueueHold: Equatable {
+    /// The Mac has no network. Ends by itself when it returns.
+    case offline
+    /// YouTube is refusing this network, with the message of the failure that showed it. Ends when the
+    /// user resumes the queue.
+    case refused(message: String)
 }
 
 @MainActor
@@ -66,6 +79,16 @@ final class DownloadManager {
     /// When true, the queue is paused: `pump()` starts nothing and the active downloads have been
     /// interrupted back to `.queued`. Persisted by the UI so a pause survives relaunch.
     private(set) var isPaused: Bool
+
+    /// Set while the queue holds itself because every remaining download would fail (ADR-0024). Unlike a
+    /// pause it leaves the active downloads alone and isn't persisted: a relaunch tries again.
+    private(set) var hold: QueueHold?
+    /// YouTube downloads that failed in a row for a reason that may be the network.
+    private var networkFailureStreak = 0
+    /// Last word from `NWPathMonitor`. Only consulted after a failure, never to forbid a start.
+    private var isOnline = true
+    /// Drains the network monitor. Non-nil only while watching, like `watchTask`.
+    private var networkTask: Task<Void, Never>?
 
     /// The current "batch": every job in the run in flight (downloading + queued + the ones already
     /// resolved in this run). Drives the global progress bar so it tracks the WHOLE batch instead of
@@ -203,7 +226,7 @@ final class DownloadManager {
         let ids = jobs.map(\.id)
         Task { [weak self] in
             for id in ids {
-                guard let self, let job = self.job(for: id) else { continue }
+                guard let self, let job = self.job(for: id), !job.state.isTerminal else { continue }
                 // `!isTerminal` deliberately still includes a `.downloading` job: resolving the bare
                 // video-id placeholder to the real title mid-download is desirable — skipping it would
                 // leave that row showing the id forever (resolveTitles runs once). All MainActor-
@@ -276,23 +299,31 @@ final class DownloadManager {
     }
 
     /// Re-queue a terminal job.
-    func retry(_ jobID: UUID) {
-        guard let job = job(for: jobID), job.state.isTerminal else { return }
-        job.state = .queued
-        job.errorMessage = nil
-        job.outputPath = nil
-        job.completedAt = nil
+    func retry(_ jobID: UUID) { retry([jobID]) }
+
+    /// Re-queue several terminal jobs with a single save (the others are ignored).
+    func retry(_ ids: [UUID]) {
+        for jobID in ids {
+            guard let job = job(for: jobID), job.state.isTerminal else { continue }
+            job.state = .queued
+            job.errorMessage = nil
+            job.outputPath = nil
+            job.completedAt = nil
+            missingFileJobIDs.remove(jobID)   // re-queued: no longer a "missing" completed file (ADR-0019)
+            batchDidUnresolve(jobID)   // terminal → queued: un-resolve it in the batch, or start a new one
+        }
         try? modelContext.save()
-        missingFileJobIDs.remove(jobID)   // re-queued: no longer a "missing" completed file (ADR-0019)
-        batchDidUnresolve(jobID)   // terminal → queued: un-resolve it in the batch, or start a new one
         pump()
     }
 
     /// Pause or resume the whole queue (ADR-0011). Pausing stops dispatching new jobs AND interrupts
     /// the active ones (SIGINT, like cancel) so `run()` returns them to `.queued` — they re-download on
     /// resume. Resuming dispatches again. The flag is persisted by the UI, so a pause survives relaunch.
+    /// Either way the user has taken over, so a hold ends too (ADR-0024).
     func setPaused(_ paused: Bool) {
-        guard paused != isPaused else { return }
+        guard paused != isPaused || hold != nil else { return }
+        hold = nil
+        networkFailureStreak = 0
         isPaused = paused
         guard paused else { pump(); return }
         for jobID in activeTasks.keys {
@@ -321,6 +352,7 @@ final class DownloadManager {
         postProcessing.remove(jobID)
         missingFileJobIDs.remove(jobID)
         batchDidRemove(jobID, wasTerminal: wasTerminal)
+        endHoldIfQueueIsEmpty()
         refreshWatchedDirectories()   // its folder may no longer hold a watched file (ADR-0019)
     }
 
@@ -356,6 +388,7 @@ final class DownloadManager {
             batchDidRemove(id, wasTerminal: wasTerminal)
         }
         try? modelContext.save()
+        endHoldIfQueueIsEmpty()
         refreshWatchedDirectories()   // re-aim the watcher after a batch removal (ADR-0019)
     }
 
@@ -398,6 +431,8 @@ final class DownloadManager {
         for task in activeTasks.values { task.cancel() }
         watchTask?.cancel()
         watchTask = nil
+        networkTask?.cancel()
+        networkTask = nil
         folderWatcher.stop()
         Task { await service.terminateAll() }
     }
@@ -487,17 +522,64 @@ final class DownloadManager {
             .map(\.id)
     }
 
+    // MARK: Holding the queue (ADR-0024)
+
+    /// Begin following the Mac's network state. Idempotent and app-only, like `startFileWatching()`.
+    func startNetworkWatching() {
+        guard networkTask == nil else { return }
+        networkTask = Task { [weak self] in
+            for await path in NWPathMonitor() { self?.networkChanged(isOnline: path.status != .unsatisfied) }
+        }
+    }
+
+    /// The Mac lost or recovered its network. Recovering it resumes a queue held for that reason; a
+    /// refusal by YouTube is not lifted by a network event, so that hold waits for the user.
+    func networkChanged(isOnline: Bool) {
+        self.isOnline = isOnline
+        guard isOnline, hold == .offline else { return }
+        hold = nil
+        pump()
+    }
+
+    /// Count a failed job that isn't coming back and hold the queue once enough of them in a row point at
+    /// the network, provided something is left to protect. Call before `finish`, which starts the next one.
+    private func countNetworkFailure(message: String) {
+        networkFailureStreak += 1
+        if networkFailureStreak >= Constants.networkFailuresBeforeHold, !queuedJobs().isEmpty {
+            beginHold(.refused(message: message))
+        }
+    }
+
+    private func beginHold(_ reason: QueueHold) {
+        guard hold == nil, !isPaused else { return }
+        hold = reason
+        if case .refused(let message) = reason {
+            Task { await notifier.notifyQueueHeld(message: message) }
+        }
+    }
+
+    /// A hold and its count only make sense while something waits. Left behind on an emptied queue, they
+    /// would keep the next download from starting, or stop the next list at its first failure.
+    private func endHoldIfQueueIsEmpty() {
+        guard queuedJobs().isEmpty else { return }
+        hold = nil
+        networkFailureStreak = 0
+    }
+
     // MARK: Scheduling
 
-    /// Start as many queued jobs as the concurrency limit allows.
-    private func pump() {
-        guard !isPaused else { return }   // paused: dispatch nothing until resume (ADR-0011)
+    private func queuedJobs() -> [DownloadJob] {
         let queuedRaw = DownloadState.queued.rawValue
         let descriptor = FetchDescriptor<DownloadJob>(
             predicate: #Predicate { $0.stateRaw == queuedRaw },
             sortBy: [SortDescriptor(\.createdAt)])
-        let queued = (try? modelContext.fetch(descriptor)) ?? []
-        for job in queued where activeTasks.count < concurrencyLimit {
+        return (try? modelContext.fetch(descriptor)) ?? []
+    }
+
+    /// Start as many queued jobs as the concurrency limit allows.
+    private func pump() {
+        guard !isPaused, hold == nil else { return }   // dispatch nothing until resume (ADR-0011, ADR-0024)
+        for job in queuedJobs() where activeTasks.count < concurrencyLimit {
             start(job)
         }
     }
@@ -569,6 +651,15 @@ final class DownloadManager {
                 // reach its API (yt-dlp makes that fatal). Re-run ONCE without SponsorBlock so the user
                 // still gets the file (sponsor removal simply skipped) instead of a hard failure.
                 await run(jobID: jobID, request: request, skipSponsorBlock: true, attempt: attempt)
+            } else if !isOnline, (error as? YTDLPError)?.mayComeFromLostNetwork == true {
+                // The Mac has no network: not the video's fault, and the rest of the queue would fail the
+                // same way. Hold BEFORE requeue(), whose pump() would restart this very job (ADR-0024).
+                beginHold(.offline)
+                requeue(jobID: jobID)
+            } else if case YTDLPError.rateLimited = error {
+                // The whole session is cut off, whatever the video: keep the job and stop at once.
+                beginHold(.refused(message: ErrorMessages.rateLimited))
+                requeue(jobID: jobID)
             } else if case YTDLPError.transientDownloadError = error, attempt < Constants.maxAutomaticRetries {
                 // A transient YouTube failure (403/429, dropped connection). A fresh attempt re-extracts
                 // new stream URLs and almost always succeeds — exactly what the user does by hitting
@@ -586,7 +677,13 @@ final class DownloadManager {
                 }
             } else {
                 let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                finish(jobID: jobID, state: .failed, outputPath: nil, error: message)
+                // Another site's failure only speaks for itself.
+                let affectsQueue = (error as? YTDLPError)?.mayAffectWholeQueue == true
+                    && YouTubeURL.isLikelyYouTubeURL(request.url)
+                if affectsQueue { countNetworkFailure(message: message) }
+                // Once on hold, its single notification speaks for every failure of that kind.
+                finish(jobID: jobID, state: .failed, outputPath: nil, error: message,
+                       notify: !(affectsQueue && hold != nil))
             }
         }
     }
@@ -627,12 +724,16 @@ final class DownloadManager {
             let title = job.title
             switch state {
             case .completed where notify: Task { await notifier.notifyCompleted(title: title) }
-            case .failed:    Task { await notifier.notifyFailed(title: title, message: error ?? String(localized: "The download failed.")) }
+            case .failed where notify: Task { await notifier.notifyFailed(title: title, message: error ?? String(localized: "The download failed.")) }
             default:         break
             }
         }
-        if state == .completed { refreshWatchedDirectories() }   // watch the new file's folder (ADR-0019)
+        if state == .completed {
+            networkFailureStreak = 0      // YouTube does serve this network (ADR-0024)
+            refreshWatchedDirectories()   // watch the new file's folder (ADR-0019)
+        }
         batchDidResolve(jobID)   // count this terminal job toward the batch bar (ADR-0012)
+        endHoldIfQueueIsEmpty()
         pump()
     }
 

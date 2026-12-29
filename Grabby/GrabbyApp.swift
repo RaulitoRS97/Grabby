@@ -68,6 +68,7 @@ struct GrabbyApp: App {
                     await downloadManager.applyGlobalArguments(YTDLPGlobalOptions.arguments(
                         rateLimitKBps: preferences.rateLimitKBps,
                         removeSponsorSegments: preferences.removeSponsorSegments))
+                    downloadManager.startNetworkWatching()
                     downloadManager.resumeInterruptedJobs()
                     // Watch the download folders so a file deleted/moved in Finder updates the library
                     // live; the initial scan also catches deletions made while Grabby was closed (ADR-0019).

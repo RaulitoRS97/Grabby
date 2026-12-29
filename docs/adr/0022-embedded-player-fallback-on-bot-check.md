@@ -6,8 +6,8 @@ Status: Accepted (2026-12-28)
 
 YouTube can restrict a **network** from watching anonymously: every video, for every default yt-dlp
 client, fails with "Sign in to confirm you're not a bot". Measured on 2026-12-28 with yt-dlp 2026.12.12
-on a residential line without a VPN: `tv_samsung`, `visionos` (the defaults), `mweb`, `android_vr` and
-`web_safari` were all refused, while **`web_embedded`** (the iframe player) answered without signing in.
+on a restricted network: `tv_samsung`, `visionos` (the defaults), `mweb`, `android_vr` and `web_safari`
+were all refused, while **`web_embedded`** (the iframe player) answered without signing in.
 Until now Grabby gave up on the first refusal, so on such a network it could not download anything.
 
 ## Decision

@@ -7,9 +7,8 @@ Status: Accepted (2026-12-28)
 `ModelContainer(for:)` without a configuration stores in `~/Library/Application Support/default.store`.
 For a sandboxed app that path is private. Grabby is not sandboxed (ADR-0003), so the file is **shared with
 every other non-sandboxed SwiftData program**. Whoever opens it migrates it to their own schema, and the
-migration **drops the tables of the others**. On the developer's Mac the file's history showed three
-programs taking turns (Grabby, NotchNook and Apple's `icloudmailagent`), and Grabby's table was empty.
-Reproduced with two small programs: each one wiped the other's rows, with no error on either side.
+migration **drops the tables of the others**. Seen in practice: several programs, one of them part of
+macOS, had taken turns migrating the file, and Grabby's table was empty. Reproduced with two small programs: each one wiped the other's rows, with no error on either side.
 
 ## Decision
 

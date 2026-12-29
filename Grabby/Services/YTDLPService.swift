@@ -55,6 +55,9 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
     /// YouTube answered "Sign in to confirm you're not a bot": it distrusts the user's NETWORK, not the
     /// video. Distinct case so the service can try the other player client before giving up (ADR-0022).
     case botCheck
+    /// YouTube cut the whole session off for up to an hour (too many videos). Distinct case so the
+    /// manager keeps the job and stops the queue instead of failing every video in it (ADR-0024).
+    case rateLimited
     case downloadFailed(String)
 
     var errorDescription: String? {
@@ -73,6 +76,8 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
             return String(localized: "Couldn't reach the SponsorBlock API; the download continued without removing sponsors.")
         case .botCheck:
             return ErrorMessages.botCheck
+        case .rateLimited:
+            return ErrorMessages.rateLimited
         case .transientDownloadError(let detail), .downloadFailed(let detail):
             return detail
         }
@@ -86,7 +91,26 @@ nonisolated extension YTDLPError {
         switch self {
         case .botCheck, .metadataFailed, .metadataUnavailable, .downloadFailed: return true
         case .binariesMissing, .metadataTimeout, .metadataDecodingFailed, .sponsorBlockUnavailable,
-             .transientDownloadError: return false
+             .transientDownloadError, .rateLimited: return false
+        }
+    }
+
+    /// Whether losing the network mid-download can surface as this error. Wider than the transient one:
+    /// yt-dlp words a lost connection differently at each stage.
+    var mayComeFromLostNetwork: Bool {
+        switch self {
+        case .transientDownloadError, .downloadFailed: return true
+        default: return false
+        }
+    }
+
+    /// Whether the failure may be about the network rather than about the video, so that several in a
+    /// row mean the rest of the queue would fail too (ADR-0024).
+    var mayAffectWholeQueue: Bool {
+        switch self {
+        case .botCheck, .rateLimited, .transientDownloadError: return true
+        case .binariesMissing, .metadataTimeout, .metadataUnavailable, .metadataDecodingFailed,
+             .metadataFailed, .sponsorBlockUnavailable, .downloadFailed: return false
         }
     }
 }
@@ -231,6 +255,8 @@ actor YTDLPService: YTDLPServicing {
             "--progress",
             "-N", "\(Constants.concurrentFragments)",     // concurrent DASH/HLS fragments
             "--fragment-retries", "\(Constants.fragmentRetries)",  // ride out flaky HLS fragments
+            // yt-dlp's default is to skip the ones it can't get and deliver a truncated file as if finished (ADR-0016).
+            "--abort-on-unavailable-fragments",
         ]
         if let ffmpegDirectory {
             args += ["--ffmpeg-location", ffmpegDirectory.path(percentEncoded: false)]
@@ -556,6 +582,8 @@ actor YTDLPService: YTDLPServicing {
             // Before the transient test: a bot check often travels with a 429, and re-running the same
             // client three more times would only confirm YouTube's suspicion (ADR-0022).
             if ErrorMessages.isBotCheck(stderr) { return .botCheck }
+            // Also before it, and before "video unavailable", which YouTube puts in the same sentence.
+            if ErrorMessages.isRateLimited(stderr) { return .rateLimited }
             if isTransientDownloadFailure(stderr) {
                 return .transientDownloadError(ErrorMessages.humanMessage(forStderr: stderr)
                                                ?? String(localized: "The download failed."))
@@ -566,7 +594,10 @@ actor YTDLPService: YTDLPServicing {
 
     /// Map a metadata/playlist probe's non-zero exit.
     nonisolated static func mapMetadataError(_ error: ProcessError) -> YTDLPError {
-        if case .terminated(_, let stderr) = error, ErrorMessages.isBotCheck(stderr) { return .botCheck }
+        if case .terminated(_, let stderr) = error {
+            if ErrorMessages.isBotCheck(stderr) { return .botCheck }
+            if ErrorMessages.isRateLimited(stderr) { return .rateLimited }
+        }
         return mapProcessError(error) { $0.map(YTDLPError.metadataFailed) ?? .metadataUnavailable }
     }
 
@@ -586,7 +617,9 @@ actor YTDLPService: YTDLPServicing {
                          "unable to download video data", "unable to download webpage", "urlopen error",
                          "connection reset", "connection aborted", "connection refused", "timed out",
                          "timeout", "temporary failure", "name resolution", "network is unreachable",
-                         "remote end closed", "read operation timed out"]
+                         "remote end closed", "read operation timed out",
+                         // An HLS/DASH fragment that failed after every one of its own retries.
+                         "not found, unable to continue"]
         return transient.contains(where: { lower.contains($0) })
     }
 
