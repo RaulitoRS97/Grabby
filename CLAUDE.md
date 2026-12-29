@@ -60,8 +60,10 @@ Grabby/
     Constants.swift          Calibrated constants (Table 2 of docs/invariantes.md)
   Services/
     ProcessLineStream.swift  Process → AsyncThrowingStream<String> (readabilityHandler; no bytes.lines)
-    BinaryLocator.swift       Resolves yt-dlp/ffmpeg/deno (override→bundle→dev) + PATH, incl. the embedded
-                              Python that runs the yt-dlp zipapp (ADR-0002,0006,0015)
+    BinaryLocator.swift       Resolves yt-dlp/ffmpeg/deno (bundle→dev→Application Support) + PATH, incl. the
+                              embedded Python that runs the yt-dlp zipapp; the updater's yt-dlp goes first only
+                              while it is newer than the app's (ADR-0002,0006,0015)
+    YTDLPVersion.swift        Version of a yt-dlp zipapp, read from the file without running it (ADR-0006)
     YTDLPService.swift        actor: fetchMetadata, download, parser, cancellation (I1,I2; ADR-0005);
                               thumbnail → JPEG and retry without SponsorBlock if its API goes down (ADR-0010);
                               isTransientDownloadFailure classifies 403/429/network for auto-retry (ADR-0021);
@@ -247,6 +249,11 @@ docs/adr/ docs/invariantes.md docs/documentacion.md
   byte-for-byte alone; an orphan `-wal` or an unusable copy doesn't block the start; the test host never opens
   the real library. Sabotage: open the legacy file as the library, skip `removeStoreFiles`, or rethrow after a
   bad import → fails. (ADR-0023)
+- **The newest yt-dlp runs, the rest comes from the app** (`BinaryLocatorTests`;
+  `RealYTDLPOptionsTests.versionReadFromTheFileIsTheReportedOne`): an old updater's copy doesn't outlive a newer
+  Grabby; deno/ffmpeg/Python come from the bundle; an unreadable version keeps the updater's copy; a damaged file
+  has no version and never crashes. Sabotage: put Application Support first, compare as text or with `>=`, or drop
+  the bounds check → fails. (ADR-0006)
 - **Bytecode outside the bundle** (`BinaryLocatorTests`): the child environment points Python's cache at
   `~/Library/Caches`. Sabotage: drop `PYTHONPYCACHEPREFIX` → fails. (ADR-0015)
 - **Album tag from list title** (`YTDLPArgumentsTests.albumOverrideEmitsParseMetadataValue` /

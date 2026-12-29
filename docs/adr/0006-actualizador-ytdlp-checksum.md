@@ -45,3 +45,15 @@ checksum, but **activating** the binary does — that is why downloading/verifyi
 the user's explicit action in Settings, and **I4/I5 never run in the background**. The
 `lastUpdateCheck` stamp is only updated after a successful check (a network failure retries on the
 next launch, rather than waiting another week).
+
+## Note (2026-12-29) — the override only wins while it is newer
+
+Preferring Application Support **always** meant that whoever had updated yt-dlp once kept that copy after
+installing a newer Grabby, however old it had become. The same order also applied to deno, ffmpeg and Python,
+which nothing updates there. Now everything comes from the app, and the updater's yt-dlp goes first only while
+its version is higher; Application Support remains as a last resort. The version is read from inside the
+zipapp (`YTDLPVersion`, under 1 ms) because running `--version` takes about half a second and the answer is
+needed on every launch. If it can't be read, the updater's copy wins, so a future change in yt-dlp's
+packaging can't disable updates.
+**Discarded — deleting the old copy when the app is updated**: it isn't needed, and it would leave whoever
+goes back to an older Grabby without it.

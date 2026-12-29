@@ -5,11 +5,13 @@
 //  Resolves the three embedded binaries (yt-dlp, ffmpeg, deno) and builds the PATH that lets yt-dlp
 //  auto-discover Deno (the JS runtime YouTube now requires) and ffmpeg — see ADR-0002.
 //
-//  Resolution order for yt-dlp (ADR-0006, `resolvedYTDLPURL`):
-//    1. user override in Application Support (written by the in-app updater),
-//    2. the copy bundled in Contents/Resources/bin,
-//    3. a dev directory from the GRABBY_BIN_DIR env var (point it at ./Vendor when running from
-//       Xcode before the Copy Files build phase exists).
+//  Resolution order (ADR-0006):
+//    1. the copy bundled in Contents/Resources/bin,
+//    2. a dev directory from the GRABBY_BIN_DIR env var (point it at ./Vendor when running from
+//       Xcode before the Copy Files build phase exists),
+//    3. Application Support.
+//  yt-dlp is the exception (`resolvedYTDLPURL`): the in-app updater writes it to Application Support,
+//  and that copy goes first while it is newer than the app's own.
 //
 
 import Foundation
@@ -17,7 +19,7 @@ import Foundation
 nonisolated struct BinaryLocator: Sendable {
     /// `Contents/Resources/bin` inside the app bundle, if present.
     let bundleBinDirectory: URL?
-    /// `~/Library/Application Support/Grabby/bin` — where the updater writes overrides.
+    /// `~/Library/Application Support/Grabby/bin` — where the updater writes its yt-dlp.
     let overrideDirectory: URL
     /// Optional dev directory from `GRABBY_BIN_DIR`.
     let devBinDirectory: URL?
@@ -45,24 +47,33 @@ nonisolated struct BinaryLocator: Sendable {
                              devBinDirectory: dev)
     }
 
-    /// Resolve a binary by name, honouring the override → bundle → dev order. Returns the first that
-    /// exists and is executable.
-    func resolve(_ name: String, fileManager: FileManager = .default) -> URL? {
-        for directory in searchDirectories {
-            let candidate = directory.appendingPathComponent(name)
-            if fileManager.isExecutableFile(atPath: candidate.path) { return candidate }
-        }
-        return nil
+    /// Resolve a binary by name: the first of `searchDirectories` that has it and can run it.
+    func resolve(_ name: String) -> URL? { Self.resolve(name, in: searchDirectories) }
+
+    private static func resolve(_ name: String, in directories: [URL]) -> URL? {
+        directories.map { $0.appendingPathComponent(name) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    var resolvedYTDLPURL: URL? { resolve(Self.ytdlpName) }
+    /// The updater's yt-dlp while it is newer than the app's own. Otherwise, someone who once updated it
+    /// would keep that old copy after installing a newer Grabby. If a version can't be read, the
+    /// updater's wins: it is a verified download the user asked for.
+    var resolvedYTDLPURL: URL? {
+        guard let updated = Self.resolve(Self.ytdlpName, in: [overrideDirectory]),
+              let own = Self.resolve(Self.ytdlpName, in: ownDirectories)
+        else { return resolve(Self.ytdlpName) }
+        guard let updatedVersion = YTDLPVersion(zipApp: updated), let ownVersion = YTDLPVersion(zipApp: own)
+        else { return updated }
+        return updatedVersion > ownVersion ? updated : own
+    }
     var resolvedFFmpegURL: URL? { resolve(Self.ffmpegName) }
     var resolvedDenoURL: URL? { resolve(Self.denoName) }
 
     /// Directories to prepend to PATH so spawned yt-dlp finds deno + ffmpeg without absolute paths.
-    var searchDirectories: [URL] {
-        [overrideDirectory, bundleBinDirectory, devBinDirectory].compactMap { $0 }
-    }
+    /// Application Support goes last: helpers found there are leftovers that nothing updates.
+    var searchDirectories: [URL] { ownDirectories + [overrideDirectory] }
+
+    private var ownDirectories: [URL] { [bundleBinDirectory, devBinDirectory].compactMap(\.self) }
 
     /// `bin/python/bin` for each search dir — the embedded relocatable Python lives there (ADR-0015).
     /// yt-dlp is now the Python *zipapp* (`#!/usr/bin/env python3`), so its `python3` must be on PATH;
