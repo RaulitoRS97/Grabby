@@ -20,8 +20,9 @@ final class Composer {
             // Once the field has text, hide the clipboard chip (the user is typing/pasting their own).
             if !trimmedURL.isEmpty { clipboardSuggestion = nil }
             // Drop a stale preview once the typed URL no longer matches what was analyzed, so a
-            // download can never use video A's title/thumbnail with video B's URL.
-            if (metadata != nil || playlist != nil), YouTubeURL.normalized(trimmedURL) != analyzedURL {
+            // download can never use video A's title/thumbnail with video B's URL. `isBatch` apart: a second
+            // link typed after one with parameters still normalizes to the first.
+            if metadata != nil || playlist != nil, isBatch || YouTubeURL.normalized(trimmedURL) != analyzedURL {
                 metadata = nil
                 playlist = nil
                 partOfPlaylistURL = nil
@@ -51,6 +52,13 @@ final class Composer {
     /// Session cache of analyzed video metadata, keyed by normalized URL, so re-analyzing a link
     /// (e.g. pasting it again, or revisiting one) returns instantly with no probe/spinner.
     @ObservationIgnored private var metadataCache: [String: VideoMetadata] = [:]
+
+    /// Cache a result unless it is the reduced one a bot-checked network gets (ADR-0022): that would
+    /// keep the video at 1080p for the whole session, long after the block lifted.
+    private func remember(_ result: VideoMetadata, for url: String) {
+        if !result.isFromEmbeddedPlayer { metadataCache[url] = result }
+    }
+
     /// A YouTube link found on the clipboard that the user can add with one tap.
     var clipboardSuggestion: String?
     private var lastDismissedClipboard: String?
@@ -60,10 +68,20 @@ final class Composer {
     private(set) var contextGeneration = 0
 
     var kind: DownloadKind = .video
-    var quality: VideoQuality = .default
-    /// The user's preferred quality (from defaults). `clampQuality` restores this before clamping to
-    /// what a video offers, so analyzing a 480p video and then a 4K one doesn't pin you at 480p (R6).
+    /// The quality for what is on screen: the one the user wants or, if the analyzed video doesn't reach
+    /// it, the best it has. Derived from the video instead of stored, so a 480p video can't lower the
+    /// next video, playlist or batch (R6).
+    var quality: VideoQuality {
+        get { offered(preferredQuality) }
+        set {
+            // Going back to what the default gives for this video only undoes an earlier pick: on a
+            // 720p video it doesn't mean "720p from now on".
+            preferredQuality = newValue == offered(defaultQuality) ? defaultQuality : newValue
+        }
+    }
+    /// The quality the user wants: the saved default until they pick another one.
     private var preferredQuality: VideoQuality = .default
+    private var defaultQuality: VideoQuality = .default
     var allowAV1VP9 = false
     var audioBitrateKbps = Constants.defaultAudioBitrateKbps
     var audioFormat: AudioFormat = .mp3
@@ -76,20 +94,28 @@ final class Composer {
 
     init() {}
 
-    /// Seed the format choices from the user's saved defaults (call once when the view appears).
+    /// Seed the format choices from the user's saved defaults (when the view appears).
     func applyDefaults(from preferences: Preferences) {
-        kind = preferences.defaultKind
-        quality = preferences.defaultQuality
-        preferredQuality = preferences.defaultQuality
-        allowAV1VP9 = preferences.defaultAllowAV1VP9
-        audioBitrateKbps = preferences.defaultAudioBitrateKbps
-        audioFormat = preferences.defaultAudioFormat
-        videoContainer = preferences.defaultVideoContainer
-        filenameScheme = preferences.filenameScheme
-        embedThumbnail = preferences.defaultEmbedThumbnail
-        embedMetadata = preferences.defaultEmbedMetadata
-        downloadSubtitles = preferences.defaultDownloadSubtitles
-        subtitleLanguage = preferences.subtitleLanguage
+        applyDefaults(preferences.downloadDefaults, replacing: nil)
+    }
+
+    /// Take over the defaults that differ from `old`, all of them when it is nil. With the window open, a
+    /// change in Settings must reach the next download without undoing the other choices made here.
+    func applyDefaults(_ new: Options, replacing old: Options?) {
+        if new.kind != old?.kind { kind = new.kind }
+        if new.quality != old?.quality {
+            defaultQuality = new.quality
+            preferredQuality = new.quality
+        }
+        if new.allowAV1VP9 != old?.allowAV1VP9 { allowAV1VP9 = new.allowAV1VP9 }
+        if new.audioBitrateKbps != old?.audioBitrateKbps { audioBitrateKbps = new.audioBitrateKbps }
+        if new.audioFormat != old?.audioFormat { audioFormat = new.audioFormat }
+        if new.videoContainer != old?.videoContainer { videoContainer = new.videoContainer }
+        if new.filenameScheme != old?.filenameScheme { filenameScheme = new.filenameScheme }
+        if new.embedThumbnail != old?.embedThumbnail { embedThumbnail = new.embedThumbnail }
+        if new.embedMetadata != old?.embedMetadata { embedMetadata = new.embedMetadata }
+        if new.downloadSubtitles != old?.downloadSubtitles { downloadSubtitles = new.downloadSubtitles }
+        if new.subtitleLanguage != old?.subtitleLanguage { subtitleLanguage = new.subtitleLanguage }
     }
 
     var trimmedURL: String { urlText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -167,7 +193,7 @@ final class Composer {
                 let url = YouTubeURL.normalized(raw)
                 let result = try await manager.fetchMetadata(url: url)
                 guard trimmedURL == raw else { return }   // URL edited during await — discard (N9)
-                metadataCache[url] = result
+                remember(result, for: url)
                 applyMetadata(result, url: url, raw: raw, using: manager)
             } else if YouTubeURL.isPlaylistOrChannel(from: raw) {
                 // A channel enumerates via its /videos tab, falling back to the bare root (ADR-0013).
@@ -183,7 +209,7 @@ final class Composer {
                 let url = YouTubeURL.normalized(raw)
                 let result = try await manager.fetchMetadata(url: url)
                 guard trimmedURL == raw else { return }   // URL edited during await — discard (N9)
-                metadataCache[url] = result
+                remember(result, for: url)
                 applyMetadata(result, url: url, raw: raw, using: manager)
             }
         } catch {
@@ -198,7 +224,6 @@ final class Composer {
     private func applyMetadata(_ result: VideoMetadata, url: String, raw: String, using manager: DownloadManager) {
         metadata = result
         analyzedURL = url
-        clampQuality(to: result)
         // Surface "this single video belongs to a playlist" only when the pasted URL carries a list=.
         partOfPlaylistURL = YouTubeURL.playlistID(from: raw) != nil ? raw : nil
         // Eagerly enumerate that list (non-blocking) so its videos are visible before the user commits
@@ -219,12 +244,10 @@ final class Composer {
         playlistMembership = result
     }
 
-    /// Restore the preferred quality, then lower it if it exceeds what this video offers. Restoring
-    /// first means a previous low-res video doesn't permanently cap a later high-res one (R6).
-    private func clampQuality(to metadata: VideoMetadata) {
-        quality = preferredQuality
-        guard let maxHeight = metadata.maxAvailableHeight, quality.maxHeight > maxHeight else { return }
-        quality = VideoQuality.allCases.last { $0.maxHeight <= maxHeight } ?? VideoQuality.allCases[0]
+    /// `wanted`, or the best quality of the video on screen when it doesn't reach that far.
+    private func offered(_ wanted: VideoQuality) -> VideoQuality {
+        guard let offered = metadata?.availableQualities, !offered.contains(wanted) else { return wanted }
+        return offered.last ?? wanted
     }
 
     func makeRequest(destination: URL) -> DownloadRequest? {
@@ -236,7 +259,7 @@ final class Composer {
     /// An immutable snapshot of the format choices, so work that crosses an `await` (e.g. playlist
     /// enumeration) builds requests from the options as they were WHEN IT STARTED, not from live
     /// state the user may have changed meanwhile (N10).
-    struct Options: Sendable {
+    struct Options: Sendable, Equatable {
         var kind: DownloadKind
         var quality: VideoQuality
         var allowAV1VP9: Bool
@@ -256,6 +279,14 @@ final class Composer {
                 audioFormat: audioFormat, videoContainer: videoContainer, filenameScheme: filenameScheme,
                 embedThumbnail: embedThumbnail, embedMetadata: embedMetadata,
                 downloadSubtitles: downloadSubtitles, subtitleLanguage: subtitleLanguage)
+    }
+
+    /// The choices for a whole playlist, channel or batch. Same as `currentOptions`, but with the quality
+    /// the user wants: the analyzed video's own limit says nothing about the rest of its list.
+    var playlistOptions: Options {
+        var options = currentOptions
+        options.quality = preferredQuality
+        return options
     }
 
     /// Build a request for an arbitrary URL with an explicit options snapshot.
@@ -297,7 +328,7 @@ final class Composer {
 
     func playlistItems(_ playlist: PlaylistMetadata,
                        destination: URL) -> [(request: DownloadRequest, title: String, thumbnailURL: String?)] {
-        playlistItems(playlist, destination: destination, options: currentOptions)
+        playlistItems(playlist, destination: destination, options: playlistOptions)
     }
 
     /// Enumerate and enqueue every playlist/channel URL of a batch. Options are snapshotted up front
@@ -305,7 +336,7 @@ final class Composer {
     /// enumeration is collected and surfaced (not just the last one), so the user learns why links
     /// didn't appear in the queue (N11 / R7).
     func enqueuePlaylists(_ urls: [String], using manager: DownloadManager, destination: URL) async {
-        let options = currentOptions     // snapshot BEFORE any await
+        let options = playlistOptions    // snapshot BEFORE any await
         let gen = contextGeneration      // identity of this batch action
         var failures: [(url: String, message: String)] = []
         for url in urls {
@@ -338,5 +369,17 @@ final class Composer {
         playlistMembership = nil
         errorMessage = nil
         isEnqueuing = false
+    }
+}
+
+extension Preferences {
+    /// The saved defaults for new downloads, as one value whose changes the main window can observe.
+    var downloadDefaults: Composer.Options {
+        Composer.Options(
+            kind: defaultKind, quality: defaultQuality, allowAV1VP9: defaultAllowAV1VP9,
+            audioBitrateKbps: defaultAudioBitrateKbps, audioFormat: defaultAudioFormat,
+            videoContainer: defaultVideoContainer, filenameScheme: filenameScheme,
+            embedThumbnail: defaultEmbedThumbnail, embedMetadata: defaultEmbedMetadata,
+            downloadSubtitles: defaultDownloadSubtitles, subtitleLanguage: subtitleLanguage)
     }
 }

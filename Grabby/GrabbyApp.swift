@@ -35,13 +35,18 @@ struct GrabbyApp: App {
     init() {
         let container: ModelContainer
         do {
-            container = try ModelContainer(for: DownloadJob.self)
+            container = LibraryStore.isTestHost
+                ? try ModelContainer(for: DownloadJob.self,
+                                     configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+                : try LibraryStore.makeContainer()
         } catch {
             fatalError("Failed to create the SwiftData ModelContainer: \(error)")
         }
         modelContainer = container
 
-        let prefs = Preferences()
+        let prefs = LibraryStore.isTestHost
+            ? Preferences(defaults: UserDefaults(suiteName: "com.raul.Grabby.test-host") ?? .standard)
+            : Preferences()
         _preferences = State(initialValue: prefs)
         _downloadManager = State(initialValue: DownloadManager(
             modelContext: container.mainContext,
@@ -63,6 +68,7 @@ struct GrabbyApp: App {
                     await downloadManager.applyGlobalArguments(YTDLPGlobalOptions.arguments(
                         rateLimitKBps: preferences.rateLimitKBps,
                         removeSponsorSegments: preferences.removeSponsorSegments))
+                    downloadManager.startNetworkWatching()
                     downloadManager.resumeInterruptedJobs()
                     // Watch the download folders so a file deleted/moved in Finder updates the library
                     // live; the initial scan also catches deletions made while Grabby was closed (ADR-0019).

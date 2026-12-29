@@ -27,6 +27,10 @@ struct UserNotificationNotifier: DownloadNotifying {
         await post(title: String(localized: "Download failed"), body: "\(title) — \(message)")
     }
 
+    func notifyQueueHeld(message: String) async {
+        await post(title: String(localized: "Queue on hold"), body: message)
+    }
+
     private func post(title: String, body: String) async {
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()

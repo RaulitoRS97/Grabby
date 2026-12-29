@@ -77,6 +77,115 @@ struct ComposerManagerStateTests {
         #expect(composer.quality == .default)     // R6: restored to 1080p, NOT pinned at 480p
     }
 
+    /// The analyzed video's own limit must not reach what is downloaded next: its whole list, another
+    /// playlist, or a batch.
+    @Test func aLowResolutionVideoDoesNotLowerListsOrBatches() async throws {
+        let (manager, fake, container) = try makeManager()
+        _ = container
+        let composer = Composer()
+        let list = try oneEntryPlaylist()
+        fake.stubMetadata = meta(height: 480)
+        composer.urlText = "https://youtu.be/dQw4w9WgXcQ"
+        await composer.analyze(using: manager)
+        #expect(composer.makeRequest(destination: Self.tmp)?.quality == .p480)
+        #expect(composer.playlistOptions.quality == .p1080)
+        #expect(composer.playlistItems(list, destination: Self.tmp).first?.request.quality == .p1080)
+
+        composer.reset()
+        #expect(composer.makeRequest(forURL: "https://youtu.be/e-j2QHsc8P8", destination: Self.tmp).quality == .p1080)
+    }
+
+    /// A link with parameters absorbs what is typed after it, so the pair still normalizes to the first
+    /// video. It must drop its preview all the same, or its limit would rule the batch.
+    @Test func addingASecondLinkDropsTheAnalyzedVideo() async throws {
+        let (manager, fake, container) = try makeManager()
+        _ = container
+        let composer = Composer()
+        fake.stubMetadata = meta(height: 480)
+        composer.urlText = "https://youtu.be/dQw4w9WgXcQ?si=abc"
+        await composer.analyze(using: manager)
+        #expect(composer.quality == .p480)
+        composer.urlText += " https://youtu.be/e-j2QHsc8P8"
+        #expect(composer.isBatch && composer.metadata == nil)
+        #expect(composer.quality == .p1080)
+        composer.quality = .p2160
+        #expect(composer.makeRequest(forURL: composer.batchURLs[1], destination: Self.tmp).quality == .p2160)
+    }
+
+    /// A quality picked by hand is a wish, like every other option: it stays for lists and later videos.
+    @Test func aPickedQualityIsKept() async throws {
+        let (manager, fake, container) = try makeManager()
+        _ = container
+        let composer = Composer()
+        fake.stubMetadata = meta(height: 2160)
+        composer.urlText = "https://youtu.be/dQw4w9WgXcQ"
+        await composer.analyze(using: manager)
+        composer.quality = .p2160
+        composer.reset()
+        #expect(composer.quality == .p2160)
+        #expect(composer.playlistOptions.quality == .p2160)
+
+        fake.stubMetadata = meta(height: 720)
+        composer.urlText = "https://youtu.be/e-j2QHsc8P8"
+        await composer.analyze(using: manager)
+        #expect(composer.quality == .p720)          // the best this one has…
+        #expect(composer.playlistOptions.quality == .p2160)
+        composer.quality = .p480
+        #expect(composer.playlistOptions.quality == .p480)
+        composer.quality = .p720                    // …and going back to it only undoes the 480p
+        #expect(composer.playlistOptions.quality == .p1080)
+    }
+
+    // MARK: Settings — a changed default reaches the open window, and only that one
+
+    @Test func aChangedDefaultAppliesWithoutTouchingOtherChoices() async throws {
+        let suite = "grabby-test-\(UUID().uuidString)"
+        let preferences = Preferences(defaults: try #require(UserDefaults(suiteName: suite)))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let (manager, fake, container) = try makeManager()
+        _ = container
+        let composer = Composer()
+        composer.applyDefaults(from: preferences)
+        composer.videoContainer = .mkv              // a choice for the current link
+
+        fake.stubMetadata = meta(height: 480)
+        composer.urlText = "https://youtu.be/dQw4w9WgXcQ"
+        await composer.analyze(using: manager)
+
+        let before = preferences.downloadDefaults
+        preferences.filenameScheme = .titleOnly
+        preferences.defaultQuality = .p2160
+        composer.applyDefaults(preferences.downloadDefaults, replacing: before)
+
+        #expect(composer.filenameScheme == .titleOnly)
+        #expect(composer.videoContainer == .mkv)
+        #expect(composer.quality == .p480)          // still what this video offers
+        #expect(composer.playlistOptions.quality == .p2160)
+    }
+
+    /// Every default is wired: change them all and each one must arrive.
+    @Test func everyDefaultReachesTheComposer() throws {
+        let suite = "grabby-test-\(UUID().uuidString)"
+        let preferences = Preferences(defaults: try #require(UserDefaults(suiteName: suite)))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let composer = Composer()
+        composer.applyDefaults(from: preferences)
+        let before = preferences.downloadDefaults
+        preferences.defaultKind = .audio
+        preferences.defaultQuality = .p720
+        preferences.defaultAllowAV1VP9.toggle()
+        preferences.defaultAudioBitrateKbps = 320
+        preferences.defaultAudioFormat = .flac
+        preferences.defaultVideoContainer = .mkv
+        preferences.filenameScheme = .titleOnly
+        preferences.defaultEmbedThumbnail.toggle()
+        preferences.defaultEmbedMetadata.toggle()
+        preferences.defaultDownloadSubtitles.toggle()
+        preferences.subtitleLanguage = "ja"
+        composer.applyDefaults(preferences.downloadDefaults, replacing: before)
+        #expect(composer.currentOptions == preferences.downloadDefaults)
+    }
+
     // MARK: R7 — batch playlist failures are surfaced, successes enqueue
 
     @Test func batchPlaylistFailureIsSurfaced() async throws {

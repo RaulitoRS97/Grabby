@@ -1,0 +1,103 @@
+//
+//  RealYTDLPOptionsTests.swift
+//  GrabbyTests
+//
+//  Hands every argv shape Grabby can build to the REAL yt-dlp option parser. The other argument tests
+//  only check that expected flags are present, so an invented one (`--no-keep-subs`) broke every
+//  subtitled download unnoticed. Offline: a `file://` URL is rejected right after parsing. Skipped
+//  where no yt-dlp is installed.
+//
+
+import Foundation
+import Testing
+@testable import Grabby
+
+struct RealYTDLPOptionsTests {
+
+    /// stderr of a yt-dlp run that is expected to fail (on the URL, not on the options).
+    private static func stderr(_ arguments: [String]) async -> String {
+        let locator = BinaryLocator.standard()
+        guard let ytdlp = locator.resolvedYTDLPURL else { return "" }
+        let process = ProcessLineStream(executableURL: ytdlp, arguments: arguments,
+                                        environment: locator.childEnvironment())
+        do {
+            _ = try await process.runCollectingOutput(timeout: .seconds(30), timeoutError: { CancellationError() })
+            return ""
+        } catch ProcessError.terminated(_, let stderr) {
+            return stderr
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    @Test(.enabled(if: BinaryLocator.standard().resolvedYTDLPURL != nil))
+    func everyArgumentShapeIsAccepted() async {
+        let url = "file:///grabby-options-test"
+        let destination = FileManager.default.temporaryDirectory
+        var shapes: [[String]] = []
+        for client in [PlayerClient.standard, .embedded] {
+            shapes.append(YTDLPService.metadataArguments(url: url, client: client))
+            for container in VideoContainer.allCases {
+                shapes.append(YTDLPService.downloadArguments(
+                    request: DownloadRequest(url: url, videoContainer: container, destinationDirectory: destination,
+                                             downloadSubtitles: true, albumOverride: "A: 100%"),
+                    ffmpegDirectory: destination, client: client))
+            }
+        }
+        for format in AudioFormat.allCases {
+            shapes.append(YTDLPService.downloadArguments(
+                request: DownloadRequest(url: url, kind: .audio, audioFormat: format, destinationDirectory: destination),
+                ffmpegDirectory: destination))
+        }
+        shapes.append(YTDLPService.playlistArguments(url: url))
+        shapes.append(YTDLPGlobalOptions.arguments(rateLimitKBps: 512, removeSponsorSegments: true)
+                      + YTDLPService.metadataArguments(url: url))
+
+        await withTaskGroup(of: (String, String).self) { group in
+            for shape in shapes { group.addTask { (shape.joined(separator: " "), await Self.stderr(shape)) } }
+            for await (shape, stderr) in group {
+                #expect(stderr.contains("file://"), "rejected before reaching the URL: \(stderr) — \(shape)")
+            }
+        }
+    }
+
+    /// The version the real yt-dlp picks from a saved video description, for the quality Grabby asks for.
+    private static func pickedSize(from sizes: [(Int, Int)], quality: VideoQuality, allowAV1VP9: Bool) async throws -> String {
+        let formats = sizes.map { width, height in
+            #"{"format_id":"\#(width)","url":"http://localhost/v","ext":"mp4","vcodec":"avc1.640028","acodec":"none","width":\#(width),"height":\#(height)}"#
+        } + [#"{"format_id":"140","url":"http://localhost/a","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2"}"#]
+        let info = FileManager.default.temporaryDirectory.appending(path: "grabby-info-\(UUID().uuidString).json")
+        try Data(#"{"id":"x","title":"t","extractor":"youtube","_type":"video","webpage_url":"http://localhost/v","formats":[\#(formats.joined(separator: ","))]}"#.utf8)
+            .write(to: info)
+        defer { try? FileManager.default.removeItem(at: info) }
+
+        let request = DownloadRequest(url: "u", quality: quality, allowAV1VP9: allowAV1VP9,
+                                      destinationDirectory: FileManager.default.temporaryDirectory)
+        let locator = BinaryLocator.standard()
+        let process = ProcessLineStream(
+            executableURL: try #require(locator.resolvedYTDLPURL),
+            arguments: ["--ignore-config", "--load-info-json", info.path, "--simulate",
+                        "--print", "%(width)sx%(height)s",
+                        "-f", request.formatSelector, "-S", try #require(request.sortOrder)],
+            environment: locator.childEnvironment())
+        return try await process.runCollectingOutput(timeout: .seconds(30), timeoutError: { CancellationError() })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// What the user gets for a quality, decided by yt-dlp itself: a vertical video used to come out at
+    /// 480x854 for 1080p, and to fail for 720p (ADR-0004).
+    @Test(.enabled(if: BinaryLocator.standard().resolvedYTDLPURL != nil), arguments: [false, true])
+    func qualityMeansTheShorterSide(allowAV1VP9: Bool) async throws {
+        let horizontal = [(854, 480), (1280, 720), (1920, 1080)]
+        let vertical = horizontal.map { ($0.1, $0.0) }
+        let widescreen = [(854, 354), (1280, 532), (1920, 798)]
+        async let short = Self.pickedSize(from: vertical, quality: .p1080, allowAV1VP9: allowAV1VP9)
+        async let lowShort = Self.pickedSize(from: vertical, quality: .p720, allowAV1VP9: allowAV1VP9)
+        async let trailer = Self.pickedSize(from: widescreen, quality: .p1080, allowAV1VP9: allowAV1VP9)
+        async let limited = Self.pickedSize(from: horizontal, quality: .p720, allowAV1VP9: allowAV1VP9)
+        #expect(try await short == "1080x1920")
+        #expect(try await lowShort == "720x1280")
+        #expect(try await trailer == "1920x798")
+        #expect(try await limited == "1280x720")   // still a limit, not just "the best"
+    }
+}

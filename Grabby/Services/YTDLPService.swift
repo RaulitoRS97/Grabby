@@ -52,6 +52,12 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
     /// case so the manager can re-run it automatically a few times (a fresh extraction usually clears
     /// it) before surfacing this message (ADR-0021).
     case transientDownloadError(String)
+    /// YouTube answered "Sign in to confirm you're not a bot": it distrusts the user's NETWORK, not the
+    /// video. Distinct case so the service can try the other player client before giving up (ADR-0022).
+    case botCheck
+    /// YouTube cut the whole session off for up to an hour (too many videos). Distinct case so the
+    /// manager keeps the job and stops the queue instead of failing every video in it (ADR-0024).
+    case rateLimited
     case downloadFailed(String)
 
     var errorDescription: String? {
@@ -68,8 +74,43 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
             return detail
         case .sponsorBlockUnavailable:
             return String(localized: "Couldn't reach the SponsorBlock API; the download continued without removing sponsors.")
+        case .botCheck:
+            return ErrorMessages.botCheck
+        case .rateLimited:
+            return ErrorMessages.rateLimited
         case .transientDownloadError(let detail), .downloadFailed(let detail):
             return detail
+        }
+    }
+}
+
+nonisolated extension YTDLPError {
+    /// Whether a run with a different YouTube client could turn out differently. Not for a timeout or a
+    /// missing binary, nor for the two errors the manager already re-runs by itself.
+    var mayBeClientSpecific: Bool {
+        switch self {
+        case .botCheck, .metadataFailed, .metadataUnavailable, .downloadFailed: return true
+        case .binariesMissing, .metadataTimeout, .metadataDecodingFailed, .sponsorBlockUnavailable,
+             .transientDownloadError, .rateLimited: return false
+        }
+    }
+
+    /// Whether losing the network mid-download can surface as this error. Wider than the transient one:
+    /// yt-dlp words a lost connection differently at each stage.
+    var mayComeFromLostNetwork: Bool {
+        switch self {
+        case .transientDownloadError, .downloadFailed: return true
+        default: return false
+        }
+    }
+
+    /// Whether the failure may be about the network rather than about the video, so that several in a
+    /// row mean the rest of the queue would fail too (ADR-0024).
+    var mayAffectWholeQueue: Bool {
+        switch self {
+        case .botCheck, .rateLimited, .transientDownloadError: return true
+        case .binariesMissing, .metadataTimeout, .metadataUnavailable, .metadataDecodingFailed,
+             .metadataFailed, .sponsorBlockUnavailable, .downloadFailed: return false
         }
     }
 }
@@ -86,9 +127,25 @@ actor YTDLPService: YTDLPServicing {
     private var probes: [UUID: ProcessLineStream] = [:]
     /// App-wide options (rate limit, SponsorBlock) prepended to every yt-dlp call.
     private var globalArguments: [String] = []
+    /// Downloads between the call to `download` and the end of their Task. Wider than `running`, which
+    /// has no entry before the first launch nor between two attempts (ADR-0022).
+    private var openDownloads: Set<UUID> = []
+    /// Open downloads asked to stop, so a cancel landing between two attempts prevents the next launch.
+    private var stopRequested: Set<UUID> = []
+    /// Open downloads whose finished file had to stay in the sandbox (promoting it failed). The sandbox
+    /// then holds the only copy and must survive every outcome, a late cancel included.
+    private var strandedInSandbox: Set<UUID> = []
+    /// Open downloads that already produced a file: running yt-dlp again would duplicate it.
+    private var producedFile: Set<UUID> = []
+    /// While in the future, YouTube is assumed to still be bot-checking this network, so the embedded
+    /// player goes first (ADR-0022).
+    private var botCheckedUntil: ContinuousClock.Instant?
+    private let botCheckMemory: Duration
 
-    init(locator: BinaryLocator = .standard()) {
+    init(locator: BinaryLocator = .standard(),
+         botCheckMemory: Duration = .seconds(Constants.botCheckMemorySeconds)) {
         self.locator = locator
+        self.botCheckMemory = botCheckMemory
     }
 
     func setGlobalArguments(_ arguments: [String]) {
@@ -110,8 +167,8 @@ actor YTDLPService: YTDLPServicing {
 
     /// Arguments for a metadata probe (`-J`). The URL is the final, single argv element (I1), behind a
     /// `--` end-of-options marker so a URL starting with `-` can't be parsed as a yt-dlp option (N3).
-    nonisolated static func metadataArguments(url: String) -> [String] {
-        ["--ignore-config", "--no-playlist", "--no-warnings", "-J", "--", url]
+    nonisolated static func metadataArguments(url: String, client: PlayerClient = .standard) -> [String] {
+        ["--ignore-config", "--no-playlist", "--no-warnings"] + client.arguments + ["-J", "--", url]
     }
 
     /// Arguments to enumerate a playlist/channel cheaply (flat, capped). URL is the last argv (I1),
@@ -188,7 +245,8 @@ actor YTDLPService: YTDLPServicing {
     /// Arguments for a download. Always argv-direct (I1). Filenames stay readable (no
     /// `--restrict-filenames`, ADR-0018); path safety rides on the relative `-o` + sandbox (ADR-0016, I2).
     nonisolated static func downloadArguments(request: DownloadRequest, ffmpegDirectory: URL?,
-                                              intermediateDirectory: URL? = nil) -> [String] {
+                                              intermediateDirectory: URL? = nil,
+                                              client: PlayerClient = .standard) -> [String] {
         var args: [String] = [
             "--ignore-config",
             "--no-playlist",
@@ -197,6 +255,8 @@ actor YTDLPService: YTDLPServicing {
             "--progress",
             "-N", "\(Constants.concurrentFragments)",     // concurrent DASH/HLS fragments
             "--fragment-retries", "\(Constants.fragmentRetries)",  // ride out flaky HLS fragments
+            // yt-dlp's default is to skip the ones it can't get and deliver a truncated file as if finished (ADR-0016).
+            "--abort-on-unavailable-fragments",
         ]
         if let ffmpegDirectory {
             args += ["--ffmpeg-location", ffmpegDirectory.path(percentEncoded: false)]
@@ -207,7 +267,8 @@ actor YTDLPService: YTDLPServicing {
         // in the home path is escaped to `%%` so yt-dlp doesn't read it as an output-template field (N7).
         let home = (intermediateDirectory ?? request.destinationDirectory).path(percentEncoded: false)
         args += ["-P", "home:\(home.replacingOccurrences(of: "%", with: "%%"))"]
-        args += ["-f", request.formatSelector]
+        args += client.arguments
+        args += ["-f", request.formatSelector(for: client)]
         if let sort = request.sortOrder { args += ["-S", sort] }
         args += request.postProcessingArguments
 
@@ -221,7 +282,7 @@ actor YTDLPService: YTDLPServicing {
                 args += ["--parse-metadata", Self.albumParseMetadata(album)]
             }
         }
-        if request.embedThumbnail {
+        if request.embedsCoverArt {
             // Convert to JPEG before embedding: YouTube serves WebP thumbnails, which often fail to
             // embed as MP3/MP4 cover art or don't render in players — JPEG is universally compatible.
             args += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
@@ -229,8 +290,8 @@ actor YTDLPService: YTDLPServicing {
         if request.kind == .video, request.downloadSubtitles {
             args += ["--write-subs", "--write-auto-subs",
                      "--sub-langs", request.subtitleLanguage,
-                     "--embed-subs", "--convert-subs", "srt",
-                     "--no-keep-subs"]   // embed only; don't litter the folder with .srt sidecars
+                     "--embed-subs", "--convert-subs", "srt"]
+            // The leftover .srt needs no flag: it stays in the per-job sandbox, deleted with it (ADR-0016).
         }
 
         args += ["-o", OutputNaming.filenameTemplate(scheme: request.filenameScheme)]   // relative; see -P home above
@@ -269,10 +330,63 @@ actor YTDLPService: YTDLPServicing {
         field == "NA" ? nil : Double(field)
     }
 
+    // MARK: Player-client fallback (ADR-0022)
+
+    /// Run `attempt` with the standard clients and, only if YouTube bot-checks them, once more with the
+    /// embedded player. Any other error is final: it is about the video, and another client won't help.
+    ///
+    /// While the network is known to be bot-checked the embedded player goes first. There, any failure
+    /// that could be the embedded player's own limitation ("Playback on other websites has been
+    /// disabled…") gets one try with the standard clients, or such a video would keep failing after the
+    /// block lifts. `mayRunAgain` vetoes a second run once the first has already delivered something.
+    private func withClientFallback<T>(for url: String, mayRunAgain: () -> Bool = { true },
+                                       _ attempt: (PlayerClient) async throws -> T) async throws -> T {
+        guard YouTubeURL.isLikelyYouTubeURL(url) else { return try await attempt(.standard) }
+
+        guard let botCheckedUntil, ContinuousClock.now < botCheckedUntil else {
+            do {
+                return try await standardAttempt(attempt)
+            } catch YTDLPError.botCheck where mayRunAgain() {
+                return try await attempt(.embedded)
+            }
+        }
+        do {
+            return try await attempt(.embedded)
+        } catch let embeddedError as YTDLPError where embeddedError.mayBeClientSpecific && mayRunAgain() {
+            do {
+                return try await standardAttempt(attempt)
+            } catch YTDLPError.botCheck {
+                throw embeddedError   // still blocked: the first error says more about this video
+            }
+        }
+    }
+
+    /// Run `attempt` with the standard clients and record what it says about the NETWORK. (The embedded
+    /// player says nothing: it also reports a bot check for a video that merely isn't embeddable.)
+    private func standardAttempt<T>(_ attempt: (PlayerClient) async throws -> T) async throws -> T {
+        let knownBefore = botCheckedUntil
+        do {
+            let result = try await attempt(.standard)
+            // Only if no other job was refused meanwhile: a long download that began before the block
+            // proves nothing about it.
+            if botCheckedUntil == knownBefore { botCheckedUntil = nil }
+            return result
+        } catch YTDLPError.botCheck {
+            botCheckedUntil = .now + botCheckMemory
+            throw YTDLPError.botCheck
+        }
+    }
+
     // MARK: Metadata
 
     func fetchMetadata(url: String) async throws -> VideoMetadata {
-        try Self.decodeMetadata(from: try await collectOutput(arguments: Self.metadataArguments(url: url)))
+        try await withClientFallback(for: url) { client in
+            try Task.checkCancellation()
+            var metadata = try Self.decodeMetadata(from: try await collectOutput(
+                arguments: Self.metadataArguments(url: url, client: client)))
+            metadata.isFromEmbeddedPlayer = client == .embedded
+            return metadata
+        }
     }
 
     func fetchPlaylist(url: String) async throws -> PlaylistMetadata {
@@ -302,7 +416,7 @@ actor YTDLPService: YTDLPServicing {
                 timeout: .seconds(Constants.metadataFetchTimeoutSeconds),
                 timeoutError: { YTDLPError.metadataTimeout })
         } catch let error as ProcessError {
-            throw Self.mapProcessError(error) { $0.map(YTDLPError.metadataFailed) ?? .metadataUnavailable }
+            throw Self.mapMetadataError(error)
         }
     }
 
@@ -337,52 +451,73 @@ actor YTDLPService: YTDLPServicing {
         let globals = skipSponsorBlock ? Self.removingSponsorBlock(globalArguments) : globalArguments
 
         // Intermediate files go to a hidden per-job temp dir (ADR-0016): the destination only ever
-        // receives the finished file. Clear any stale dir first (a leftover from a crashed run), then
-        // remove it on EVERY outcome below so a failed/cancelled download leaves nothing behind.
+        // receives the finished file. It is removed on EVERY outcome below, so a failed/cancelled
+        // download leaves nothing behind.
         let tempDir = Self.intermediateDirectory(for: jobID, in: request.destinationDirectory)
-        try? FileManager.default.removeItem(at: tempDir)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
-        let process = ProcessLineStream(
-            executableURL: ytdlp,
-            arguments: globals + Self.downloadArguments(request: request, ffmpegDirectory: ffmpegDirectory,
-                                                        intermediateDirectory: tempDir),
-            environment: locator.childEnvironment()
-        )
-        running[jobID] = process
-        process.run()
-
+        openDownloads.insert(jobID)
         let task = Task {
-            var finalKeptInSandbox = false   // set only if a (pathological) promote failed (file in tempDir)
+            var failure: Error?
             do {
-                for try await line in process.lines {
-                    if let progress = Self.parseProgressLine(line) {
-                        continuation.yield(.progress(progress))
-                    } else if line.hasPrefix(Self.producedFileMarker) {
-                        // yt-dlp finished a file INSIDE the sandbox — promote it to the real destination.
-                        let sandboxFile = URL(fileURLWithPath: String(line.dropFirst(Self.producedFileMarker.count)))
-                        let landed = Self.promoteFinal(from: sandboxFile, to: request.destinationDirectory)
-                        if landed == sandboxFile { finalKeptInSandbox = true }
-                        continuation.yield(.producedFile(path: landed.path))
-                    }
+                try await withClientFallback(for: request.url,
+                                             mayRunAgain: { !producedFile.contains(jobID) }) { client in
+                    try await runDownload(
+                        jobID: jobID, executable: ytdlp, sandbox: tempDir,
+                        arguments: globals + Self.downloadArguments(
+                            request: request, ffmpegDirectory: ffmpegDirectory,
+                            intermediateDirectory: tempDir, client: client),
+                        destination: request.destinationDirectory, continuation: continuation)
                 }
-                continuation.finish()
-            } catch let error as ProcessError {
-                continuation.finish(throwing: Self.mapDownloadError(error))
             } catch {
-                continuation.finish(throwing: error)   // e.g. CancellationError
+                failure = error
             }
-            running[jobID] = nil
+            openDownloads.remove(jobID)
+            stopRequested.remove(jobID)
+            producedFile.remove(jobID)
             // Remove the whole sandbox on EVERY outcome (success / failure / cancellation) so the user's
             // folder is left clean — unless a pathological move failure left the finished file inside it.
-            if !finalKeptInSandbox { try? FileManager.default.removeItem(at: tempDir) }
+            if strandedInSandbox.remove(jobID) == nil { try? FileManager.default.removeItem(at: tempDir) }
+            continuation.finish(throwing: failure)
         }
 
-        continuation.onTermination = { _ in
-            task.cancel()
-            process.cancel()
-        }
+        // Cancelling the Task ends the iteration over the child's lines, which interrupts the child.
+        continuation.onTermination = { _ in task.cancel() }
         return stream
+    }
+
+    /// One yt-dlp run of a download, forwarding its events. Throws `YTDLPError` or `CancellationError`.
+    private func runDownload(jobID: UUID, executable: URL, sandbox: URL, arguments: [String],
+                             destination: URL,
+                             continuation: AsyncThrowingStream<DownloadEvent, Error>.Continuation) async throws {
+        // A cancel can arrive before the first launch or between two attempts, with no child to signal.
+        guard !stopRequested.contains(jobID), !Task.isCancelled else { throw CancellationError() }
+
+        // Start from an empty sandbox: leftovers of a crashed run or of the previous attempt.
+        try? FileManager.default.removeItem(at: sandbox)
+        try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+
+        let process = ProcessLineStream(executableURL: executable, arguments: arguments,
+                                        environment: locator.childEnvironment())
+        running[jobID] = process
+        defer { running[jobID] = nil }
+        process.run()
+
+        do {
+            for try await line in process.lines {
+                if let progress = Self.parseProgressLine(line) {
+                    continuation.yield(.progress(progress))
+                } else if line.hasPrefix(Self.producedFileMarker) {
+                    // yt-dlp finished a file INSIDE the sandbox — promote it to the real destination.
+                    let sandboxFile = URL(fileURLWithPath: String(line.dropFirst(Self.producedFileMarker.count)))
+                    let landed = Self.promoteFinal(from: sandboxFile, to: destination)
+                    producedFile.insert(jobID)
+                    if landed == sandboxFile { strandedInSandbox.insert(jobID) }
+                    continuation.yield(.producedFile(path: landed.path))
+                }
+            }
+        } catch let error as ProcessError {
+            throw Self.mapDownloadError(error)
+        }
     }
 
     func cancel(jobID: UUID) {
@@ -394,6 +529,8 @@ actor YTDLPService: YTDLPServicing {
     /// `abandon` — a child that traps BOTH SIGINT and SIGTERM would otherwise wedge its concurrency
     /// slot forever, deadlocking the queue (M3). `escalateAfter` is a parameter so tests can shorten it.
     func cancel(jobID: UUID, escalateAfter: Duration) {
+        guard openDownloads.contains(jobID) else { return }
+        stopRequested.insert(jobID)
         guard let process = running[jobID] else { return }
         process.cancel()
         Task { [weak self] in
@@ -424,6 +561,7 @@ actor YTDLPService: YTDLPServicing {
     /// makes I3 a hard guarantee against a SIGTERM-trapping child is delivered by
     /// `ChildProcessRegistry.terminateAll()` from `applicationWillTerminate` (see `terminate()`) (N1).
     func terminateAll() {
+        stopRequested.formUnion(openDownloads)
         for process in running.values { process.terminate() }
         running.removeAll()
         for probe in probes.values { probe.terminate() }
@@ -441,12 +579,26 @@ actor YTDLPService: YTDLPServicing {
             if stderr.localizedCaseInsensitiveContains("sponsorblock api") {
                 return .sponsorBlockUnavailable
             }
+            // Before the transient test: a bot check often travels with a 429, and re-running the same
+            // client three more times would only confirm YouTube's suspicion (ADR-0022).
+            if ErrorMessages.isBotCheck(stderr) { return .botCheck }
+            // Also before it, and before "video unavailable", which YouTube puts in the same sentence.
+            if ErrorMessages.isRateLimited(stderr) { return .rateLimited }
             if isTransientDownloadFailure(stderr) {
                 return .transientDownloadError(ErrorMessages.humanMessage(forStderr: stderr)
                                                ?? String(localized: "The download failed."))
             }
         }
         return mapProcessError(error) { .downloadFailed($0 ?? String(localized: "The download failed.")) }
+    }
+
+    /// Map a metadata/playlist probe's non-zero exit.
+    nonisolated static func mapMetadataError(_ error: ProcessError) -> YTDLPError {
+        if case .terminated(_, let stderr) = error {
+            if ErrorMessages.isBotCheck(stderr) { return .botCheck }
+            if ErrorMessages.isRateLimited(stderr) { return .rateLimited }
+        }
+        return mapProcessError(error) { $0.map(YTDLPError.metadataFailed) ?? .metadataUnavailable }
     }
 
     /// Whether a download stderr is a TRANSIENT failure (YouTube 403/429, dropped connection, timeout)
@@ -465,7 +617,9 @@ actor YTDLPService: YTDLPServicing {
                          "unable to download video data", "unable to download webpage", "urlopen error",
                          "connection reset", "connection aborted", "connection refused", "timed out",
                          "timeout", "temporary failure", "name resolution", "network is unreachable",
-                         "remote end closed", "read operation timed out"]
+                         "remote end closed", "read operation timed out",
+                         // An HLS/DASH fragment that failed after every one of its own retries.
+                         "not found, unable to continue"]
         return transient.contains(where: { lower.contains($0) })
     }
 

@@ -13,7 +13,7 @@ import Foundation
 nonisolated struct DownloadRequest: Sendable, Hashable {
     var url: String
     var kind: DownloadKind
-    /// Max video height. Ignored for `.audio`.
+    /// Max video resolution. Ignored for `.audio`.
     var quality: VideoQuality
     /// ADR-0004 toggle: when false, restrict to H.264 (`avc1`) for QuickTime compatibility; when
     /// true, allow AV1/VP9 so 1440p/2160p are reachable (may not play in QuickTime).
@@ -75,46 +75,56 @@ nonisolated struct DownloadRequest: Sendable, Hashable {
 
 nonisolated extension DownloadRequest {
 
+    /// Whether cover art is wanted AND the output format can hold it.
+    var embedsCoverArt: Bool {
+        embedThumbnail && (kind == .video || audioFormat.supportsCoverArt)
+    }
+
     /// yt-dlp `-f` format selector.
     ///
     /// Video (ADR-0004):
-    ///  - compat (H.264): best avc1 video at/below the height + best m4a audio, muxed; fall back to
-    ///    a muxed avc1 stream, then any stream at the height, then anything.
-    ///  - allow AV1/VP9: best video at/below the height + best audio; no codec restriction.
+    ///  - compat (H.264): avc1 video + best m4a audio, muxed; fall back to a muxed avc1 stream, then
+    ///    to anything.
+    ///  - allow AV1/VP9: any video + best audio; no codec restriction.
+    /// The resolution limit is NOT here but in `sortOrder`: a `[height<=N]` filter reads a vertical
+    /// 1080x1920 video as "1920p" and delivers 480x854 for 1080p.
     /// Audio (ADR-0014): prefer YouTube's NATIVE stream for the chosen codec so yt-dlp COPIES it
     /// instead of re-encoding — Opus → the opus stream, M4A → the AAC stream (itag 140). Each ends in
     /// `/ba/b` so a rare video lacking the native codec still downloads. MP3/FLAC/WAV take best audio
     /// (re-encoded/wrapped by the post-processing flags).
-    var formatSelector: String {
+    ///
+    /// The embedded player (ADR-0022) has no audio-only streams, so a bare `/b` would fetch the full
+    /// 1080p60 video just to extract its audio. There, audio falls back to the smallest muxed streams
+    /// that still carry full-quality AAC: 93 (360p HLS), then 18 (360p MP4).
+    func formatSelector(for client: PlayerClient) -> String {
         switch kind {
         case .audio:
+            let anyAudio = client == .embedded ? "ba/93/18/b" : "ba/b"
             switch audioFormat {
             case .opus:
-                return "ba[acodec=opus]/ba/b"
+                return "ba[acodec=opus]/\(anyAudio)"
             case .m4a:
-                return "ba[ext=m4a]/ba[acodec~='^(aac|mp4a)']/140/ba/b"
+                return "ba[ext=m4a]/ba[acodec~='^(aac|mp4a)']/140/\(anyAudio)"
             case .mp3, .flac, .wav:
-                return "ba/b"
+                return anyAudio
             }
         case .video:
-            let h = quality.maxHeight
-            if allowAV1VP9 {
-                return "bv*[height<=\(h)]+ba/b[height<=\(h)]/b"
-            } else {
-                return "bv*[vcodec^=avc1][height<=\(h)]+ba[ext=m4a]/"
-                     + "b[vcodec^=avc1][height<=\(h)]/b[height<=\(h)]/b"
-            }
+            return allowAV1VP9 ? "bv*+ba/b" : "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/b"
         }
     }
 
+    var formatSelector: String { formatSelector(for: .standard) }
+
     /// yt-dlp `-S` sort order. `nil` for audio (the selector already picks best audio).
-    /// For compat video, `vcodec:h264` makes the sorter prefer avc1 over av01/vp9 among ties.
+    /// `res:N` is the quality limit, on the shorter side: the best version up to N or, if every one is
+    /// larger, the smallest. For compat video, `vcodec:h264` prefers avc1 over av01/vp9 in the fallback.
     var sortOrder: String? {
         switch kind {
         case .audio:
             return nil
         case .video:
-            return allowAV1VP9 ? "res,fps,vcodec,hdr,acodec" : "vcodec:h264,res,acodec:m4a"
+            let limit = "res:\(quality.maxHeight)"
+            return allowAV1VP9 ? "\(limit),fps,vcodec,hdr,acodec" : "vcodec:h264,\(limit),acodec:m4a"
         }
     }
 
@@ -133,7 +143,11 @@ nonisolated extension DownloadRequest {
             }
             return args
         case .video:
-            return ["--merge-output-format", videoContainer.rawValue]
+            var args = ["--merge-output-format", videoContainer.rawValue]
+            // --merge-output-format only acts when separate streams are merged. A single muxed stream
+            // (all the embedded player has) would stay an MP4 although MKV was chosen.
+            if videoContainer == .mkv { args += ["--remux-video", "mkv"] }
+            return args
         }
     }
 }

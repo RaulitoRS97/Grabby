@@ -22,6 +22,9 @@ nonisolated struct VideoMetadata: Decodable, Sendable, Identifiable, Hashable {
     let uploadDate: String?
     let webpageURL: String?
     let formats: [Format]
+    /// Set by the service, not decoded: the embedded player answered (ADR-0022), so `formats` lacks
+    /// everything above 1080p and every audio-only stream the video may really have.
+    var isFromEmbeddedPlayer = false
 
     enum CodingKeys: String, CodingKey {
         case id, title, duration
@@ -79,6 +82,10 @@ nonisolated struct VideoMetadata: Decodable, Sendable, Identifiable, Hashable {
             return true
         }
 
+        /// The "1080" of "1080p": the shorter side, as yt-dlp's `res` measures it. A vertical 1080x1920
+        /// video is 1080p too (ADR-0004).
+        var resolution: Int? { [width, height].compactMap(\.self).filter { $0 > 0 }.min() }
+
         /// True for H.264 / AVC (QuickTime-friendly), i.e. vcodec starts with `avc1`.
         var isH264: Bool { (vcodec ?? "").hasPrefix("avc1") }
     }
@@ -95,13 +102,23 @@ nonisolated extension VideoMetadata {
             : String(format: "%d:%02d", m, s)
     }
 
-    /// Distinct video heights available, descending.
-    var availableHeights: [Int] {
-        Set(formats.filter(\.hasVideo).compactMap(\.height)).sorted(by: >)
+    /// Distinct video resolutions available, descending.
+    var availableResolutions: [Int] {
+        Set(formats.filter(\.hasVideo).compactMap(\.resolution)).sorted(by: >)
     }
 
-    /// Highest video height available, or nil if the source has no video.
-    var maxAvailableHeight: Int? { availableHeights.first }
+    /// Highest video resolution available, or nil if the source has no video.
+    var maxAvailableResolution: Int? { availableResolutions.first }
+
+    /// The quality steps worth offering for this video: up to the first one that reaches its best
+    /// version. Rounded UP, because a widescreen "1080p" is only 1920x798: stopping at 720p, the last
+    /// step below 798, would hide the best version. All of them when the resolution is unknown.
+    var availableQualities: [VideoQuality] {
+        guard let best = maxAvailableResolution,
+              let top = VideoQuality.allCases.first(where: { $0.maxHeight >= best })
+        else { return VideoQuality.allCases }
+        return VideoQuality.allCases.filter { $0.maxHeight <= top.maxHeight }
+    }
 
     /// Best audio-only format (highest bitrate).
     var bestAudioFormat: Format? {
@@ -110,15 +127,36 @@ nonisolated extension VideoMetadata {
             .max { ($0.abr ?? $0.tbr ?? 0) < ($1.abr ?? $1.tbr ?? 0) }
     }
 
-    /// Best video format at or below `maxHeight`, preferring H.264 when `preferH264`.
+    /// Whether yt-dlp can copy `format`'s audio without re-encoding it (ADR-0014), or nil when the
+    /// source doesn't say which codecs it has. Mirrors the `-f` selectors: they pick an audio-only
+    /// stream when there is one, and a muxed one otherwise (all the embedded player has, ADR-0022).
+    func canCopyAudio(as format: AudioFormat) -> Bool? {
+        let audible = formats.filter { ($0.acodec ?? "none") != "none" }
+        guard !audible.isEmpty else { return nil }
+        let audioOnly = audible.filter { !$0.hasVideo }
+        func has(_ codecs: [String], in pool: [Format]) -> Bool {
+            pool.contains { candidate in codecs.contains { (candidate.acodec ?? "").hasPrefix($0) } }
+        }
+        switch format {
+        case .opus: return has(["opus"], in: audioOnly)
+        case .m4a: return has(["mp4a", "aac"], in: audioOnly.isEmpty ? audible : audioOnly)
+        case .mp3, .flac, .wav: return false
+        }
+    }
+
+    /// A format of the resolution that `DownloadRequest` lands on: the best one up to `maxHeight` or, if
+    /// every one is larger, the smallest. H.264 only when `preferH264` and there is any. Within a resolution
+    /// it takes the highest bitrate, not yt-dlp's exact choice, so sizes are an estimate.
     func bestVideoFormat(maxHeight: Int, preferH264: Bool) -> Format? {
-        let candidates = formats.filter { $0.hasVideo && ($0.height ?? 0) > 0 && ($0.height ?? .max) <= maxHeight }
+        let candidates = formats.filter { $0.hasVideo && $0.resolution != nil }
         let pool = (preferH264 && candidates.contains(where: \.isH264))
             ? candidates.filter(\.isH264)
             : candidates
-        return pool.max {
-            ($0.height ?? 0, $0.tbr ?? 0) < ($1.height ?? 0, $1.tbr ?? 0)
+        func rank(_ format: Format) -> (Int, Double) {
+            let resolution = format.resolution ?? 0
+            return (resolution <= maxHeight ? resolution : -resolution, format.tbr ?? 0)
         }
+        return pool.max { rank($0) < rank($1) }
     }
 
     /// Estimated total size (bytes) for a muxed video download at `maxHeight`.

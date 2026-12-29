@@ -181,6 +181,21 @@ struct LibraryActionsTests {
         #expect(probes == 1)                      // still 1: no second network probe
     }
 
+    @Test func reducedMetadataFromABlockedNetworkIsNotCached() async throws {
+        let (manager, fake, container) = try makeManager()
+        _ = container
+        var reduced = meta(height: 1080)
+        reduced.isFromEmbeddedPlayer = true
+        fake.stubMetadata = reduced
+        let composer = Composer()
+        composer.urlText = "https://youtu.be/dQw4w9WgXcQ"
+        await composer.analyze(using: manager)
+
+        fake.stubMetadata = meta(height: 2160)   // the block lifted
+        await composer.analyze(using: manager)
+        #expect(composer.metadata?.maxAvailableResolution == 2160)
+    }
+
     // MARK: M4 — moveToTrash failure path: file present but un-trashable → KEEP the row
 
     @Test func moveToTrashKeepsRowWhenTrashFails() async throws {

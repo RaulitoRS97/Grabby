@@ -84,6 +84,8 @@ struct ContentView: View {
                 composer.suggestFromClipboard(NSPasteboard.general.string(forType: .string))
             }
         }
+        // A default changed in Settings applies to the next download, not to the next launch.
+        .onChange(of: preferences.downloadDefaults) { old, new in composer.applyDefaults(new, replacing: old) }
         .onChange(of: manager.isPaused) { preferences.isPaused = manager.isPaused }   // persist the pause
         // The Dock + summary live in SummaryFooter so a progress tick (which mutates liveProgress)
         // re-renders only that footer, not ContentView.body — otherwise every tick re-filters and
@@ -131,6 +133,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             composerArea
             Divider()
+            if let hold = manager.hold { holdBanner(hold) }
             listArea
             if !jobs.isEmpty {
                 SummaryFooter(downloading: count(for: .downloading),
@@ -267,6 +270,31 @@ struct ContentView: View {
             .background(.red.opacity(0.1), in: .rect(cornerRadius: 10))
     }
 
+    /// Why the queue stopped by itself, and the way to start it again (ADR-0024).
+    private func holdBanner(_ hold: QueueHold) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: hold == .offline ? "wifi.slash" : "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                switch hold {
+                case .offline:
+                    Text("No internet connection. The queue will continue when it's back.")
+                case .refused(let message):
+                    Text(message)
+                    Text("The queue is on hold so the remaining videos don't fail too.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Resume") { manager.setPaused(false) }
+        }
+        .font(.callout)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.orange.opacity(0.10))
+    }
+
     private func clipboardChip(_ suggestion: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "doc.on.clipboard.fill")
@@ -380,10 +408,12 @@ struct ContentView: View {
         } else {
             List(selection: $selection) {
                 ForEach(displayedSections) { section in
-                    Section(section.title) {
+                    Section {
                         ForEach(section.jobs) { job in
                             DownloadRow(job: job).tag(job.id)
                         }
+                    } header: {
+                        sectionHeader(section)
                     }
                 }
             }
@@ -394,6 +424,21 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 if !selection.isEmpty { bulkBar }
+            }
+        }
+    }
+
+    /// Section title, plus a way to retry every failed download at once: after an outage or a block there
+    /// may be many, and the per-row button is one click each.
+    private func sectionHeader(_ section: JobSection) -> some View {
+        let failed = section.jobs.filter { $0.state == .failed }.map(\.id)
+        return HStack {
+            Text(section.title)
+            if !failed.isEmpty {
+                Spacer()
+                Button("Retry failed") { manager.retry(failed) }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
             }
         }
     }
@@ -443,6 +488,8 @@ struct ContentView: View {
     // MARK: Toolbar
 
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
+        // On hold it still offers Pause: the banner has its own Resume, and the user may want to stop the
+        // active downloads or keep the queue from continuing when the network returns.
         if manager.isPaused || count(for: .downloading) > 0 || count(for: .queued) > 0 {
             ToolbarItem(placement: .automatic) {
                 Button {
@@ -578,7 +625,7 @@ struct ContentView: View {
     private func downloadWholePlaylist(_ url: String) {
         guard !composer.isEnqueuing else { return }
         composer.isEnqueuing = true
-        let options = composer.currentOptions          // snapshot before the await (N10)
+        let options = composer.playlistOptions         // snapshot before the await (N10)
         let destination = preferences.downloadDirectory
         // Already enumerated eagerly during analysis → enqueue straight away, no second fetch.
         if let playlist = composer.playlistMembership {
@@ -655,11 +702,14 @@ private struct SummaryFooter: View {
     let completed: Int
 
     private var pending: Int { downloading + queued }
+    /// Nothing advances: paused, or on hold once the downloads already running have ended (ADR-0024).
+    private var isIdle: Bool { manager.isPaused || (manager.hold != nil && manager.activeCount == 0) }
 
     var body: some View {
         HStack(spacing: 14) {
-            if manager.isPaused {
-                Label("Paused", systemImage: "pause.circle.fill")
+            if isIdle {
+                Label(manager.isPaused ? String(localized: "Paused") : String(localized: "Queue on hold"),
+                      systemImage: "pause.circle.fill")
                     .font(.caption).foregroundStyle(.orange)
             } else if let fraction = manager.overallFraction {
                 ProgressView(value: fraction).frame(width: 130)
@@ -679,7 +729,7 @@ private struct SummaryFooter: View {
         .background(.bar)
         .onChange(of: manager.overallFraction) { syncDock() }
         .onChange(of: pending) { syncDock() }
-        .onChange(of: manager.isPaused) { syncDock() }
+        .onChange(of: isIdle) { syncDock() }
         .onAppear { syncDock() }
         // Don't tear down the global Dock from a per-window disappear while downloads (or another
         // window) remain — that wiped the bar/badge in multi-window use. Clear only when no work is
@@ -688,8 +738,8 @@ private struct SummaryFooter: View {
     }
 
     private func syncDock() {
-        // No progress bar while paused — nothing is advancing (consistent with the "Paused" footer);
+        // No progress bar while idle — nothing is advancing (consistent with the footer);
         // the pending-count badge stays. Otherwise the batch fraction would freeze a bar on the Dock.
-        DockProgress.update(fraction: manager.isPaused ? nil : manager.overallFraction, pending: pending)
+        DockProgress.update(fraction: isIdle ? nil : manager.overallFraction, pending: pending)
     }
 }

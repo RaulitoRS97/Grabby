@@ -64,5 +64,8 @@ struct AudioFormatTests {
         let mkv = DownloadRequest(url: "u", kind: .video, videoContainer: .mkv,
                                   destinationDirectory: Self.tmp).postProcessingArguments
         #expect(mkv.contains("mkv"))
+        // A single muxed stream is never merged, so MKV also needs an explicit remux; MP4 must not.
+        #expect(mkv.contains("--remux-video"))
+        #expect(!mp4.contains("--remux-video"))
     }
 }
