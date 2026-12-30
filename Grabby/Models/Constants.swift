@@ -32,8 +32,8 @@ nonisolated enum Constants {
     /// responses against hanging the UI indefinitely.
     static let metadataFetchTimeoutSeconds: TimeInterval = 30
 
-    /// Days between automatic yt-dlp update checks. YouTube breaks yt-dlp every 2–6 weeks; weekly
-    /// keeps it current without hammering the GitHub API.
+    /// Days between automatic checks for a newer yt-dlp, and for a newer Grabby (ADR-0026). YouTube breaks
+    /// yt-dlp every 2–6 weeks; weekly keeps it current without hammering the GitHub API.
     static let updateCheckIntervalDays = 7
 
     /// MP3 bitrate options offered in the UI (kbps).
@@ -116,4 +116,9 @@ nonisolated enum Constants {
     /// hours of video takes minutes. Lower = a hung yt-dlp frees its slot sooner; higher = more patience with
     /// a slow or sleeping external disk.
     static let recordingStallSeconds = 60
+
+    /// Free space (bytes) below which a failed download is put down to the disk (ADR-0024). yt-dlp doesn't always
+    /// say so: when ffmpeg runs out of space, it only reports that the conversion failed. Lower = a disk that
+    /// filled up and got a little back isn't recognised; higher = the disk gets the blame for other failures.
+    static let fullDiskBytes = 100_000_000
 }

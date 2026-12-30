@@ -3,7 +3,7 @@
 //  GrabbyTests
 //
 //  Guardian for `outputFilenameMaxTitleBytes` — byte-aware truncation boundary and constant binding.
-//  See CLAUDE.md test index and docs/invariantes.md (Tabla 2).
+//  See docs/pruebas.md and docs/invariantes.md (Tabla 2).
 //
 
 import Foundation

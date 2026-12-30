@@ -10,6 +10,8 @@ import SwiftUI
 
 struct PlaylistPreview: View {
     let playlist: PlaylistMetadata
+    /// How many entries to show. Fewer under a video's own card, or the composer wouldn't fit in the window.
+    var shown = 4
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -24,14 +26,14 @@ struct PlaylistPreview: View {
                 Spacer(minLength: 0)
             }
 
-            ForEach(playlist.entries.prefix(4)) { entry in
+            ForEach(playlist.entries.prefix(shown)) { entry in
                 Text("•  " + entry.displayName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            if playlist.count > 4 {
-                Text("…and \(playlist.count - 4) more")
+            if playlist.count > shown {
+                Text("…and \(playlist.count - shown) more")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

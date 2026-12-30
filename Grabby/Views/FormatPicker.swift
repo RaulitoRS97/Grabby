@@ -8,6 +8,20 @@
 
 import SwiftUI
 
+/// The quality asked for is above what H.264 usually offers, and 4K is off (ADR-0004).
+struct QualityNotice: View {
+    var body: some View {
+        Label {
+            Text("It will probably be downloaded at 1080p. Above that, YouTube usually has only AV1/VP9, and “Allow 4K” is off.")
+                .foregroundStyle(.secondary)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)   // in full: cut short, it lost the part that matters
+    }
+}
+
 struct FormatPicker: View {
     @Bindable var composer: Composer
     /// Analyzed metadata, used to offer only the resolutions this video actually has and to show
@@ -83,23 +97,20 @@ struct FormatPicker: View {
                     Text(qualityLabel(quality)).tag(quality)
                 }
             }
-            .frame(maxWidth: 230)
+            .fixedSize()
 
             Picker("Container", selection: $composer.videoContainer) {
                 ForEach(VideoContainer.allCases) { Text($0.rawValue.uppercased()).tag($0) }
             }
-            .frame(maxWidth: 110)
             .labelsHidden()
-
-            Toggle("Allow 4K (AV1/VP9)", isOn: $composer.allowAV1VP9)
-                .toggleStyle(.switch)
+            .fixedSize()
             Spacer()
         }
+        Toggle("Allow 4K (AV1/VP9)", isOn: $composer.allowAV1VP9)
+            .toggleStyle(.switch)
 
         if !composer.allowAV1VP9 && composer.quality.typicallyRequiresAV1VP9 {
-            Label("Above 1080p is usually AV1/VP9 only. In QuickTime-compatible mode, Grabby will use the best available H.264.", systemImage: "exclamationmark.triangle")
-                .font(.caption)
-                .foregroundStyle(.orange)
+            QualityNotice()
         } else if composer.allowAV1VP9 {
             Label("AV1/VP9 may not play in QuickTime Player.", systemImage: "info.circle")
                 .font(.caption)

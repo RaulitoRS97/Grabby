@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# notarize.sh — Build, sign (Developer ID), notarize and staple Grabby.app.
+# notarize.sh — Build, sign (Developer ID), notarize and staple Grabby.app and its installer, Grabby.dmg.
 #
 # Grabby ships outside the App Store as a notarized Developer ID app (ADR-0003). It embeds helpers in
 # Contents/Resources/bin: deno, ffmpeg, ffprobe, an embedded Python tree (python/), and yt-dlp — which
@@ -88,7 +88,8 @@ done
 # Helper entitlements (JIT/executable memory) — only for yt-dlp + deno.
 # ---------------------------------------------------------------------------
 HELPER_ENT="$(mktemp -t grabby-helper-XXXX).plist"
-trap 'rm -f "$HELPER_ENT"' EXIT
+DMG_DIR="$(mktemp -d -t grabby-dmg)"
+trap 'rm -f "$HELPER_ENT"; rm -rf "$DMG_DIR"' EXIT
 cat > "$HELPER_ENT" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -129,8 +130,11 @@ sign --entitlements "$APP_ENTITLEMENTS" "$APP" && ok "signed Grabby.app"
 # Verify signatures locally (spctl will only say 'accepted' AFTER notarization+staple).
 # ---------------------------------------------------------------------------
 log "Verifying signatures…"
-codesign --verify --deep --strict --verbose=2 "$APP" && ok "codesign --verify passed"
-codesign -dvvv "$PY_BIN" 2>&1 | grep -q "runtime" && ok "embedded Python has hardened runtime"
+codesign --verify --deep --strict --verbose=2 "$APP" || die "the signature of the app isn't valid"
+ok "codesign --verify passed"
+# Not with `| grep -q`: it closes the pipe early, codesign dies of it and `pipefail` makes that a failure.
+[[ "$(codesign -dvvv "$PY_BIN" 2>&1)" == *"(runtime)"* ]] || die "the embedded Python has no hardened runtime"
+ok "embedded Python has hardened runtime"
 
 # ---------------------------------------------------------------------------
 # Notarize + staple (needs the keychain profile).
@@ -142,19 +146,44 @@ if [ -z "${NOTARY_PROFILE:-}" ]; then
   exit 0
 fi
 
+# Usage: notarize <file to submit> <file that gets the ticket>
+notarize() {
+  xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait \
+    || die "Notarization failed. Inspect with: xcrun notarytool log <submission-id> --keychain-profile \"$NOTARY_PROFILE\""
+  # `submit --wait` also ends well when Apple rejects the file; without a ticket, stapling doesn't.
+  xcrun stapler staple "$2" || die "couldn't staple $2: was it accepted?"
+  ok "stapled $(basename "$2")"
+}
+
 ZIP="$BUILD_DIR/Grabby.zip"
-log "Zipping and submitting to Apple notary service (this can take a few minutes)…"
+log "Zipping and submitting the app to Apple notary service (this can take a few minutes)…"
 /usr/bin/ditto -c -k --keepParent "$APP" "$ZIP"
-xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait \
-  || die "Notarization failed. Inspect with: xcrun notarytool log <submission-id> --keychain-profile \"$NOTARY_PROFILE\""
+notarize "$ZIP" "$APP"
+spctl -a -vvv -t exec "$APP" || die "Gatekeeper doesn't accept the app"
 
-log "Stapling the ticket…"
-xcrun stapler staple "$APP" && ok "stapled"
-
-log "Final Gatekeeper assessment:"
-spctl -a -vvv -t exec "$APP" || true
-xcrun stapler validate "$APP" || true
+# ---------------------------------------------------------------------------
+# The installer: the stapled app and a shortcut to Applications, compressed with LZMA (ULMO), which takes 40%
+# less than the default. It is converted from a plain image because creating it like that directly takes more.
+# ---------------------------------------------------------------------------
+log "Creating Grabby.dmg…"
+DMG="$BUILD_DIR/Grabby.dmg"
+mkdir "$DMG_DIR/content"
+/usr/bin/ditto "$APP" "$DMG_DIR/content/Grabby.app"
+ln -s /Applications "$DMG_DIR/content/Applications"
+hdiutil create -quiet -volname Grabby -srcfolder "$DMG_DIR/content" -format UDZO "$DMG_DIR/plain.dmg" \
+  || die "couldn't create the image"
+# macOS may keep the new image busy for a while.
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  hdiutil convert "$DMG_DIR/plain.dmg" -quiet -ov -format ULMO -o "$DMG" 2>/dev/null && break
+  [ "$attempt" -lt 10 ] || die "couldn't compress the image"
+  sleep 6
+done
+codesign --force --timestamp --sign "$DEVELOPER_ID" "$DMG" || die "couldn't sign the image"
+hdiutil verify -quiet "$DMG" || die "the image isn't valid"
+ok "created Grabby.dmg ($(du -h "$DMG" | awk '{print $1}'))"
+log "Submitting it to Apple notary service…"
+notarize "$DMG" "$DMG"
 
 echo
 ok "Done. Notarized app: $APP"
-echo "  Distribute it (e.g. zip or a .dmg). Tip: staple the .dmg too for offline validation."
+ok "Installer to publish: $DMG"

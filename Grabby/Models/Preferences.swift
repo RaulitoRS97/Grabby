@@ -32,6 +32,7 @@ final class Preferences {
         static let rateLimitKBps = "rateLimitKBps"
         static let removeSponsorSegments = "removeSponsorSegments"
         static let lastUpdateCheck = "lastYTDLPUpdateCheck"
+        static let lastAppUpdateCheck = "lastAppUpdateCheck"
         static let isPaused = "isPaused"
         static let appLanguage = "appLanguage"
     }
@@ -88,9 +89,15 @@ final class Preferences {
     var removeSponsorSegments: Bool {
         didSet { defaults.set(removeSponsorSegments, forKey: Key.removeSponsorSegments) }
     }
-    /// When the in-app updater last checked GitHub (drives the weekly auto-check).
+    /// When yt-dlp was last known to be up to date (drives its weekly check); nil while an update waits (ADR-0006).
     var lastUpdateCheck: Date? {
         didSet { defaults.set(lastUpdateCheck?.timeIntervalSince1970 ?? 0, forKey: Key.lastUpdateCheck) }
+    }
+    /// The folder as Finder calls it: "Descargas", not "Downloads", on a Mac in Spanish.
+    var downloadDirectoryName: String { FileManager.default.displayName(atPath: downloadDirectoryPath) }
+    /// When Grabby last asked for a newer version of itself and there was none (ADR-0026).
+    var lastAppUpdateCheck: Date? {
+        didSet { defaults.set(lastAppUpdateCheck?.timeIntervalSince1970 ?? 0, forKey: Key.lastAppUpdateCheck) }
     }
     /// Whether the download queue is paused (persisted so a pause survives relaunch — ADR-0011).
     var isPaused: Bool {
@@ -130,8 +137,12 @@ final class Preferences {
         removeSponsorSegments = defaults.bool(forKey: Key.removeSponsorSegments)
         isPaused = defaults.bool(forKey: Key.isPaused)
         appLanguage = defaults.string(forKey: Key.appLanguage) ?? "system"
-        let stamp = defaults.double(forKey: Key.lastUpdateCheck)
-        lastUpdateCheck = stamp > 0 ? Date(timeIntervalSince1970: stamp) : nil
+        func date(_ key: String) -> Date? {
+            let stamp = defaults.double(forKey: key)
+            return stamp > 0 ? Date(timeIntervalSince1970: stamp) : nil
+        }
+        lastUpdateCheck = date(Key.lastUpdateCheck)
+        lastAppUpdateCheck = date(Key.lastAppUpdateCheck)
 
         // Re-clamp in case an old defaults value is out of range.
         concurrencyLimit = max(1, min(concurrencyLimit, Constants.maxConcurrentDownloads))

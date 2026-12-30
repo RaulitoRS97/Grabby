@@ -13,11 +13,13 @@ import Network
 import Observation
 import SwiftData
 
-/// Posts user notifications on completion/failure. Real implementation in Phase 4.
+/// Tells the user how the downloads end and why the queue stops. The app uses `UserNotificationNotifier`.
 protocol DownloadNotifying: Sendable {
     func notifyCompleted(title: String) async
     func notifyFailed(title: String, message: String) async
-    /// The queue stopped by itself; replaces one failure notification per remaining video.
+    /// Several downloads ended; replaces one notification for each (ADR-0012).
+    func notifyBatchFinished(completed: Int, failed: Int) async
+    /// The queue stopped by itself. Told at once, without waiting for the batch (ADR-0024).
     func notifyQueueHeld(message: String) async
 }
 
@@ -25,6 +27,7 @@ protocol DownloadNotifying: Sendable {
 struct NoopNotifier: DownloadNotifying {
     func notifyCompleted(title: String) async {}
     func notifyFailed(title: String, message: String) async {}
+    func notifyBatchFinished(completed: Int, failed: Int) async {}
     func notifyQueueHeld(message: String) async {}
 }
 
@@ -32,8 +35,8 @@ struct NoopNotifier: DownloadNotifying {
 enum QueueHold: Equatable {
     /// The Mac has no network. Ends by itself when it returns.
     case offline
-    /// YouTube is refusing this network, with the message of the failure that showed it. Ends when the
-    /// user resumes the queue.
+    /// YouTube is refusing this network, or nothing can be saved in the folder, with the message of the failure
+    /// that showed it. Ends when the user resumes the queue.
     case refused(message: String)
 }
 
@@ -69,7 +72,12 @@ final class DownloadManager {
     /// Base backoff between automatic retries of a transient download failure (ADR-0021). Injected so
     /// tests run the retry path with no real wait (`.zero`).
     private let retryBackoff: Duration
-    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    /// Told when downloads begin and when none is left, to keep the Mac from going to sleep meanwhile: a live
+    /// stream isn't broadcast again, and a cut download starts over. Injected so tests don't keep it awake.
+    private let setBusy: @MainActor (Bool) -> Void
+    private var activeTasks: [UUID: Task<Void, Never>] = [:] {
+        didSet { if oldValue.isEmpty != activeTasks.isEmpty { setBusy(!activeTasks.isEmpty) } }
+    }
     /// Jobs the user asked to cancel/remove while running. Used to (a) stop a late progress tick from
     /// re-populating the live maps for a job that's going away (N14) and (b) honour the cancel even if
     /// the child happens to exit 0 before the SIGINT lands (N16).
@@ -103,6 +111,12 @@ final class DownloadManager {
     /// How many `batchJobs` have reached a terminal state. A counter (not a per-tick fetch) so the bar
     /// stays O(active).
     private var batchResolved = 0
+    /// How the downloads of the batch ended, until the user is told about all of them at once.
+    private var unannounced: [UUID: Outcome] = [:]
+    private enum Outcome {
+        case completed(title: String)
+        case failed(title: String, message: String)
+    }
 
     /// Watches the folders holding finished downloads and ticks when one changes, so an external
     /// move/delete updates the library live. Ignores the in-flight download sandbox (`.grabby-tmp`,
@@ -123,7 +137,8 @@ final class DownloadManager {
         trashFile: @escaping @MainActor (URL) throws -> Void = {
             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
         },
-        retryBackoff: Duration = .seconds(Constants.automaticRetryBackoffSeconds)
+        retryBackoff: Duration = .seconds(Constants.automaticRetryBackoffSeconds),
+        setBusy: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
         self.modelContext = modelContext
         self.service = service
@@ -132,6 +147,7 @@ final class DownloadManager {
         self.isPaused = paused
         self.trashFile = trashFile
         self.retryBackoff = retryBackoff
+        self.setBusy = setBusy
     }
 
     // MARK: Queries used by the UI / tests
@@ -141,9 +157,11 @@ final class DownloadManager {
 
     /// Progress over the current batch for the global bar (Dock + footer): resolved jobs count as 1,
     /// active downloads add their live fraction, queued jobs count as 0 — so finishing one pushes the
-    /// bar UP (never back) and the queue is included. nil when no batch is in flight (ADR-0012).
+    /// bar UP (never back) and the queue is included. nil when no batch is in flight (ADR-0012), and while only
+    /// live streams are being recorded: nobody knows how long they last, and the bar would stay at 0%.
     var overallFraction: Double? {
-        guard !batchJobs.isEmpty else { return nil }
+        guard !batchJobs.isEmpty,
+              activeTasks.isEmpty || !activeTasks.keys.allSatisfy({ recordingSince[$0] != nil }) else { return nil }
         var partials = 0.0
         for id in activeTasks.keys where batchJobs.contains(id) {
             partials += postProcessing.contains(id) ? 0.99 : (liveProgress[id]?.fractionCompleted ?? 0)
@@ -321,6 +339,7 @@ final class DownloadManager {
             job.outputPath = nil
             job.completedAt = nil
             missingFileJobIDs.remove(jobID)   // re-queued: no longer a "missing" completed file (ADR-0019)
+            unannounced[jobID] = nil
             batchDidUnresolve(jobID)   // terminal → queued: un-resolve it in the batch, or start a new one
         }
         try? modelContext.save()
@@ -365,6 +384,7 @@ final class DownloadManager {
         postProcessing.remove(jobID)
         missingFileJobIDs.remove(jobID)
         batchDidRemove(jobID, wasTerminal: wasTerminal)
+        announceBatchIfOver()
         endHoldIfQueueIsEmpty()
         refreshWatchedDirectories()   // its folder may no longer hold a watched file (ADR-0019)
     }
@@ -438,6 +458,7 @@ final class DownloadManager {
             batchDidRemove(id, wasTerminal: wasTerminal)
         }
         try? modelContext.save()
+        announceBatchIfOver()
         endHoldIfQueueIsEmpty()
         refreshWatchedDirectories()   // re-aim the watcher after a batch removal (ADR-0019)
     }
@@ -628,6 +649,16 @@ final class DownloadManager {
         return (try? modelContext.fetch(descriptor)) ?? []
     }
 
+    /// Whether a download added after `jobID`, queued or already running, goes to another folder: the user has chosen
+    /// a new one since. Holding the queue for the old folder would then never let the new ones through: the job that
+    /// failed is older, and would stop the queue again at every Resume (ADR-0024).
+    private func newerJobsGoElsewhere(than jobID: UUID) -> Bool {
+        guard let failed = job(for: jobID) else { return false }
+        return (queuedJobs() + activeTasks.keys.compactMap { job(for: $0) }).contains {
+            $0.destinationPath != failed.destinationPath && $0.createdAt > failed.createdAt
+        }
+    }
+
     /// Start as many queued jobs as the concurrency limit allows.
     private func pump() {
         guard !isPaused, hold == nil else { return }   // dispatch nothing until resume (ADR-0011, ADR-0024)
@@ -670,6 +701,7 @@ final class DownloadManager {
                     recordingSince[jobID] = .now
                     liveProgress[jobID] = nil      // left by something fetched before it, like subtitles
                     postProcessing.remove(jobID)
+                    announceBatchIfOver()
                 case .recordingEnded:
                     recordingSince[jobID] = nil
                 case .producedFile(let path):
@@ -695,7 +727,7 @@ final class DownloadManager {
                 finish(jobID: jobID, state: .completed, outputPath: nil, error: nil)
             }
         } catch is CancellationError {
-            if pauseRequested.contains(jobID) { requeue(jobID: jobID) }
+            if pauseRequested.contains(jobID), !cancelRequested.contains(jobID) { requeue(jobID: jobID) }
             else { finish(jobID: jobID, state: .cancelled, outputPath: nil, error: nil) }
         } catch {
             // Non-zero exit. yt-dlp traps SIGINT and exits non-zero, so a requested cancel surfaces
@@ -705,20 +737,37 @@ final class DownloadManager {
                 finish(jobID: jobID, state: .cancelled, outputPath: nil, error: nil)
             } else if pauseRequested.contains(jobID) {
                 requeue(jobID: jobID)
+            } else if let producedPath, YouTubeURL.videoID(from: request.url) != nil
+                        || (error as? YTDLPError) == .sponsorBlockUnavailable {
+                // yt-dlp delivered the video, complete, and ended with an error because of an extra: SponsorBlock's
+                // API (ADR-0010), a subtitle whose download was cut (ADR-0027)… This is the result, and running
+                // again would leave a second copy. A page of another site may hold more videos, and the error be
+                // about the next one.
+                finish(jobID: jobID, state: .completed, outputPath: producedPath, error: nil)
             } else if !skipSponsorBlock, case YTDLPError.sponsorBlockUnavailable = error {
-                // The download itself was fine; only the optional SponsorBlock post-processor couldn't
-                // reach its API (yt-dlp makes that fatal). Re-run ONCE without SponsorBlock so the user
-                // still gets the file (sponsor removal simply skipped) instead of a hard failure.
+                // Only the optional SponsorBlock post-processor failed: it couldn't reach its API. Re-run ONCE
+                // without SponsorBlock so the user still gets the file (sponsor removal simply skipped).
                 recordingSince[jobID] = nil
                 await run(jobID: jobID, request: request, skipSponsorBlock: true, attempt: attempt)
-            } else if !isOnline, (error as? YTDLPError)?.mayComeFromLostNetwork == true {
+            } else if request.downloadSubtitles, case YTDLPError.subtitlesUnavailable = error {
+                // Go on without the automatic subtitles, which are those YouTube refuses, and then without any:
+                // they aren't worth the video (ADR-0027).
+                var request = request
+                liveProgress[jobID] = nil
+                postProcessing.remove(jobID)
+                recordingSince[jobID] = nil
+                if request.automaticSubtitles { request.automaticSubtitles = false } else { request.downloadSubtitles = false }
+                await run(jobID: jobID, request: request, skipSponsorBlock: skipSponsorBlock, attempt: attempt)
+            } else if !isOnline, (error as? YTDLPError)?.mayHaveAnotherCause == true {
                 // The Mac has no network: not the video's fault, and the rest of the queue would fail the
                 // same way. Hold BEFORE requeue(), whose pump() would restart this very job (ADR-0024).
                 beginHold(.offline)
                 requeue(jobID: jobID)
-            } else if case YTDLPError.rateLimited = error {
-                // The whole session is cut off, whatever the video: keep the job and stop at once.
-                beginHold(.refused(message: ErrorMessages.rateLimited))
+            } else if let error = error as? YTDLPError, error.stopsTheQueue,
+                      !(error.isAboutTheFolder && newerJobsGoElsewhere(than: jobID)) {
+                // The whole session is cut off, or nothing can be saved, whatever the video: keep the job and
+                // stop at once.
+                beginHold(.refused(message: error.localizedDescription))
                 requeue(jobID: jobID)
             } else if case YTDLPError.transientDownloadError = error, attempt < Constants.maxAutomaticRetries {
                 // A transient YouTube failure (403/429, dropped connection). A fresh attempt re-extracts
@@ -742,9 +791,7 @@ final class DownloadManager {
                 let affectsQueue = (error as? YTDLPError)?.mayAffectWholeQueue == true
                     && YouTubeURL.isLikelyYouTubeURL(request.url)
                 if affectsQueue { countNetworkFailure(message: message) }
-                // Once on hold, its single notification speaks for every failure of that kind.
-                finish(jobID: jobID, state: .failed, outputPath: nil, error: message,
-                       notify: !(affectsQueue && hold != nil))
+                finish(jobID: jobID, state: .failed, outputPath: nil, error: message)
             }
         }
     }
@@ -783,11 +830,12 @@ final class DownloadManager {
             if let outputPath { job.fileSizeBytes = Self.fileSize(atPath: outputPath) }
             try? modelContext.save()
 
-            let title = job.title
             switch state {
-            case .completed where notify: Task { await notifier.notifyCompleted(title: title) }
-            case .failed where notify: Task { await notifier.notifyFailed(title: title, message: error ?? String(localized: "The download failed.")) }
-            default:         break
+            case .completed where notify:
+                unannounced[jobID] = .completed(title: job.title)
+            case .failed where notify:
+                unannounced[jobID] = .failed(title: job.title, message: error ?? String(localized: "The download failed."))
+            default: break
             }
         }
         if state == .completed {
@@ -795,6 +843,7 @@ final class DownloadManager {
             refreshWatchedDirectories()   // watch the new file's folder (ADR-0019)
         }
         batchDidResolve(jobID)   // count this terminal job toward the batch bar (ADR-0012)
+        announceBatchIfOver()
         endHoldIfQueueIsEmpty()
         if removeWhenFinished.remove(jobID) != nil { remove(jobID) }
         pump()
@@ -853,6 +902,24 @@ final class DownloadManager {
         if !batchJobs.isEmpty, batchResolved >= batchJobs.count {
             batchJobs.removeAll()
             batchResolved = 0
+        }
+    }
+
+    /// Tell the user how the batch ended, once: a list can have hundreds of videos. A live recording can go on
+    /// for hours, so the rest of the batch doesn't wait for it.
+    private func announceBatchIfOver() {
+        let recordings = recordingSince.keys.count { batchJobs.contains($0) }
+        guard batchJobs.count - batchResolved <= recordings, let only = unannounced.values.first else { return }
+        let outcomes = unannounced.values
+        let completed = outcomes.count { if case .completed = $0 { true } else { false } }
+        let failed = outcomes.count - completed
+        unannounced = [:]
+        Task { [notifier] in
+            switch only {
+            case _ where completed + failed > 1: await notifier.notifyBatchFinished(completed: completed, failed: failed)
+            case .completed(let title): await notifier.notifyCompleted(title: title)
+            case .failed(let title, let message): await notifier.notifyFailed(title: title, message: message)
+            }
         }
     }
 

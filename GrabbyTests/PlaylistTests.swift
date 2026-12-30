@@ -30,6 +30,18 @@ struct PlaylistTests {
         #expect(YouTubeURL.isPlaylistOrChannel(from: "https://www.youtube.com/@Blender"))
     }
 
+    /// They can only fail, one by one. A video that is really called that has a duration.
+    @Test func deletedAndPrivateVideosAreLeftOut() throws {
+        let playlist = try YTDLPService.decodePlaylist(from: """
+            {"title":"Old","entries":[
+              {"id":"aaaaaaaaaaa","title":"[Deleted video]","duration":null},
+              {"id":"bbbbbbbbbbb","title":"[Private video]"},
+              {"id":"ccccccccccc","title":"[Private video]","duration":60},
+              {"id":"ddddddddddd","title":"Live now","duration":null}]}
+            """)
+        #expect(playlist.entries.map(\.videoID) == ["ccccccccccc", "ddddddddddd"])
+    }
+
     @Test func nonYouTubeListURLIsNotAPlaylist() {
         // L6: playlistID / isPlaylistOrChannel must validate the host, not read ?list= from any URL.
         #expect(YouTubeURL.playlistID(from: "https://vimeo.com/album?list=PLabc") == nil)

@@ -57,12 +57,15 @@ liable for misuse. Please respect creators and platform rules.
 - Record **live streams**: stop whenever you want and what was recorded is saved, also if you quit Grabby.
 - Library with a status sidebar (downloading / queued / completed / failed), search, and multi-select bulk
   actions. In-progress downloads stay on top, in playlist order.
-- Per-download actions (row + right-click): open, reveal in Finder, copy link, download again, remove, or
-  **move the file to the Trash** (recoverable).
+- Per-download actions (row + right-click): open, reveal in Finder, copy link (or the error of a failed one),
+  download again, remove, or **move the file to the Trash** (recoverable).
 - Embed cover art, metadata, chapters, and subtitles; optional **SponsorBlock** segment removal.
 - Configurable destination folder and filename scheme.
 - In-app **yt-dlp updater** that verifies the download’s checksum before installing it.
-- Completion notifications and a Dock progress bar / pending-count badge.
+- Completion notifications (one per list, not one per video) and a Dock progress bar / pending-count badge.
+- Keeps the Mac awake while something downloads, and stops the queue, instead of failing every video, when the disk is
+  full or YouTube refuses more downloads.
+- Tells you when there is a new version of Grabby.
 - **6-language interface** with an in-app picker (Settings → Language).
 
 ## Languages
@@ -89,12 +92,13 @@ Requires **Xcode 26**. Running from Xcode before the Copy Files phase is set up?
 scheme to the absolute path of `./Vendor` and Grabby will find the binaries there.
 
 **Distribution:** `./notarize.sh` builds a Release app, signs it (Developer ID + Hardened Runtime, helpers
-signed inside-out), then notarizes and staples it. See the script header for the one-time setup.
+signed inside-out), notarizes and staples it, and does the same with the installer, `build/Grabby.dmg`. See the
+script header for the one-time setup.
 
 ## Third-party components & licenses
 
-Grabby bundles, unmodified, several open-source components (binaries plus an embedded Python). It is a
-separate work that merely invokes them as external processes.
+Grabby bundles several open-source components (binaries plus an embedded Python), unmodified except that the parts
+of Python that yt-dlp doesn't use are left out. It is a separate work that merely invokes them as external processes.
 
 | Component | License | Source |
 |-----------|---------|--------|

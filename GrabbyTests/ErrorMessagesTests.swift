@@ -32,6 +32,16 @@ struct ErrorMessagesTests {
             == String(localized: "This video is DRM-protected (Netflix, Prime Video, Disney+…) and can't be downloaded."))
     }
 
+    /// What an analysis without a connection and a private list really say.
+    @Test func offlineAndPrivateListsAreNotShownRaw() {
+        #expect(ErrorMessages.humanMessage(forStderr: "ERROR: [youtube] x: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com'")
+            == String(localized: "Couldn't connect to YouTube. Check your internet connection."))
+        #expect(ErrorMessages.humanMessage(forStderr: "ERROR: [youtube:tab] WL: YouTube said: The playlist does not exist.")
+            == String(localized: "That playlist is private or doesn't exist."))
+        #expect(ErrorMessages.humanMessage(forStderr: "ERROR: [youtube:tab] PL0: Failed to resolve url (does the playlist exist?)")
+            != String(localized: "Couldn't connect to YouTube. Check your internet connection."))
+    }
+
     @Test func fallsBackToLastStderrLineStrippingErrorPrefix() {
         let stderr = """
         [debug] some noise

@@ -18,7 +18,7 @@ Status: Accepted (date)   [or "Superseded by NNNN" / "Deprecated"]
 
 Create an ADR **only** if the decision has a rationale a reader could not deduce from the code (a
 trade-off, a discarded alternative, a bug that motivated something). If it merely describes what the
-code does, it belongs in `CLAUDE.md` or a changelog: **it is not an ADR**.
+code does, it belongs in `docs/estructura.md` or a changelog: **it is not an ADR**.
 
 - ~1 page (≤ ~80 lines). Don't pad. Not one ADR per commit nor per cosmetic polish.
 - Refinement of an ADR → amendment/Note **within** that ADR, not a new one.
@@ -55,3 +55,5 @@ code does, it belongs in `CLAUDE.md` or a changelog: **it is not an ADR**.
 | [0023](0023-library-in-its-own-store-file.md) | The library lives in its own store file | Accepted |
 | [0024](0024-queue-holds-on-network-failures.md) | The queue holds itself when the network is the problem | Accepted |
 | [0025](0025-live-recordings-are-never-thrown-away.md) | Live recordings are never thrown away | Accepted |
+| [0026](0026-tell-when-there-is-a-new-grabby.md) | Grabby tells when there is a new version, but doesn't install it | Accepted |
+| [0027](0027-a-refused-subtitle-does-not-cost-the-video.md) | A subtitle that YouTube refuses doesn't cost the video | Accepted |

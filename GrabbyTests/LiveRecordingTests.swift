@@ -44,7 +44,7 @@ struct LiveRecordingTests {
             Self.stores.append(container)
             let manager = DownloadManager(modelContext: container.mainContext, service: service ?? FakeYTDLPService(),
                                           paused: paused)
-            let request = DownloadRequest(url: "https://example.com/live", destinationDirectory: folder)
+            let request = DownloadRequest(url: "https://example.com/live", destinationDirectory: folder, downloadSubtitles: true)
             return (manager, manager.enqueue(request, title: "Live"))
         }
         private static var stores: [ModelContainer] = []
@@ -706,6 +706,24 @@ struct LiveRecordingTests {
         return (manager, job, fake)
     }
 
+    /// The bar can't say how much is left of a live stream: it would stay at 0% for hours.
+    @Test func thereIsNoBarWhileOnlyRecording() async throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        let (manager, job, fake) = try await recordingJob(setup)
+        #expect(manager.overallFraction == nil)
+        manager.setConcurrencyLimit(2)                                    // a download next to it does have an end
+        let next = manager.enqueue(DownloadRequest(url: "https://example.com/next", destinationDirectory: setup.folder), title: "Next")
+        await waitUntil { fake.isInFlight(next.id) }
+        #expect(manager.isActive(next.id) && manager.overallFraction != nil)
+        fake.complete(jobID: next.id)
+        await waitUntil { !manager.isActive(next.id) }
+        #expect(manager.overallFraction == nil)
+        fake.emit(.recordingEnded, jobID: job.id)                         // the page goes on with a video
+        await waitUntil { manager.recordingSince.isEmpty }
+        #expect(manager.overallFraction != nil)
+    }
+
     @Test func aStreamThatEndsByItselfIsBeingFinishedToo() async throws {
         let setup = try Setup()
         defer { setup.cleanUp() }
@@ -740,7 +758,7 @@ struct LiveRecordingTests {
     }
 
     /// Nothing was recorded and Grabby tries again: until it records, the row can't say that it does.
-    @Test(arguments: [YTDLPError.transientDownloadError("403"), .sponsorBlockUnavailable])
+    @Test(arguments: [YTDLPError.transientDownloadError("403"), .sponsorBlockUnavailable, .subtitlesUnavailable])
     func anAutomaticRetryIsNotRecordingYet(error: YTDLPError) async throws {
         let setup = try Setup()
         defer { setup.cleanUp() }

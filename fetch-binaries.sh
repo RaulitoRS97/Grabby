@@ -114,6 +114,24 @@ log "Installing yt-dlp's default Python deps into the embedded Python…"
   mutagen pycryptodomex websockets brotli certifi requests urllib3
 ok "yt-dlp Python deps installed (mutagen, pycryptodomex, websockets, brotli, certifi, requests, urllib3)"
 
+# Keep only what runs yt-dlp: half of the tree is never used (pip, Tcl/Tk with its IDLE editor, C headers, a
+# second copy of the interpreter as a library), and the commands that pip leaves in bin/ carry the full path of
+# this folder, with the name of the user who builds the app. Nothing of the standard library beyond that list:
+# a future yt-dlp may need it.
+log "Trimming the embedded Python…"
+PY_DIR="$VENDOR_DIR/python"
+PY_LIB="$PY_DIR/lib/python3.12"
+[ -d "$PY_LIB" ] || die "unexpected Python layout (no $PY_LIB)"
+find "$PY_DIR" -mindepth 1 -maxdepth 1 ! -name bin ! -name lib -exec rm -rf {} +
+find "$PY_DIR/bin" -mindepth 1 -maxdepth 1 ! -name python ! -name python3 ! -name python3.12 -exec rm -rf {} +
+find "$PY_DIR/lib" -mindepth 1 -maxdepth 1 ! -name python3.12 -exec rm -rf {} +
+rm -rf "$PY_LIB"/{ensurepip,idlelib,lib2to3,tkinter,turtledemo} "$PY_LIB"/lib-dynload/_tkinter*.so \
+       "$PY_LIB"/site-packages/pip "$PY_LIB"/site-packages/pip-*.dist-info
+find "$PY_DIR" -name __pycache__ -type d -prune -exec rm -rf {} +
+export PYTHONDONTWRITEBYTECODE=1   # the checks below run it, and Grabby keeps its cache elsewhere (I7)
+if grep -rqF "$ROOT_DIR" "$PY_DIR"; then die "the embedded Python still contains the path of this folder"; fi
+ok "Embedded Python trimmed to $(du -sh "$PY_DIR" | awk '{print $1}')"
+
 # ---------------------------------------------------------------------------
 # 2) deno  (aarch64 / arm64)
 # ---------------------------------------------------------------------------
@@ -208,21 +226,32 @@ ok "embedded Python is arm64"
 # yt-dlp is the zipapp: it runs via the embedded Python (its shebang resolves `python3` on PATH).
 # Mirror the runtime PATH Grabby builds (BinaryLocator): bin/ for deno+ffmpeg, python/bin for python3.
 RUNTIME_PATH="$VENDOR_DIR:$VENDOR_DIR/python/bin:$PATH"
-PATH="$RUNTIME_PATH" "$VENDOR_DIR/yt-dlp" --version >/dev/null \
-  && ok "yt-dlp runs: $(PATH="$RUNTIME_PATH" "$VENDOR_DIR/yt-dlp" --version)"
-"$VENDOR_DIR/ffmpeg"  -version >/dev/null 2>&1 && ok "ffmpeg runs: $("$VENDOR_DIR/ffmpeg" -version 2>/dev/null | head -1)"
-"$VENDOR_DIR/ffprobe" -version >/dev/null 2>&1 && ok "ffprobe runs: $("$VENDOR_DIR/ffprobe" -version 2>/dev/null | head -1)"
-"$VENDOR_DIR/deno"    --version >/dev/null   && ok "deno runs: $("$VENDOR_DIR/deno" --version | head -1)"
-# Embedding works end-to-end only with ffprobe + mutagen present (the channel-download regression).
-PATH="$RUNTIME_PATH" "$VENDOR_DIR/python/bin/python3" -c 'import mutagen' 2>/dev/null \
-  && ok "mutagen importable (needed for --embed-thumbnail/-metadata)" \
-  || die "mutagen not importable in the embedded Python"
+# Whatever doesn't run stops the script: it would end up in a release.
+# Usage: check_runs <name> <command…>
+check_runs() {
+  local name="$1" output; shift
+  output="$(PATH="$RUNTIME_PATH" "$@" 2>&1)" || die "$name doesn't run: $output"
+  ok "$name runs: ${output%%$'\n'*}"
+}
+check_runs "yt-dlp"  "$VENDOR_DIR/yt-dlp" --version
+check_runs "ffmpeg"  "$VENDOR_DIR/ffmpeg" -version
+check_runs "ffprobe" "$VENDOR_DIR/ffprobe" -version
+check_runs "deno"    "$VENDOR_DIR/deno" --version
+# What yt-dlp loads if it is there and silently does without if it isn't. Embedding works end-to-end only with
+# ffprobe + mutagen present (the channel-download regression).
+check_runs "Python packages" "$VENDOR_DIR/python/bin/python3" -c \
+  'import brotli, certifi, Cryptodome.Cipher.AES, mutagen, requests, sqlite3, ssl, urllib3, websockets; print("all importable")'
+# ffmpeg connects by itself to live streams. The one in 1.0.1 refused every HTTPS connection, and no test of the
+# app can see it (ADR-0025). It always "fails" here for lack of an output file: what counts is what it could open.
+FF_HTTPS="$(SSL_CERT_FILE=/etc/ssl/cert.pem "$VENDOR_DIR/ffmpeg" -hide_banner -i https://www.youtube.com/robots.txt 2>&1 || true)"
+case "$FF_HTTPS" in
+  *"Input #0"*|*"Invalid data found"*) ok "ffmpeg connects over HTTPS" ;;
+  *) die "ffmpeg can't connect over HTTPS: $FF_HTTPS" ;;
+esac
 
 # Smoke test: the zipapp finds the Deno JS runtime on PATH.
 log "Smoke-testing yt-dlp + Deno JS runtime discovery…"
-if PATH="$RUNTIME_PATH" "$VENDOR_DIR/yt-dlp" --help >/dev/null 2>&1; then
-  ok "yt-dlp --help OK with Vendor/ on PATH"
-fi
+check_runs "yt-dlp --help" "$VENDOR_DIR/yt-dlp" --help
 
 echo
 log "Done. Vendor/ contents:"

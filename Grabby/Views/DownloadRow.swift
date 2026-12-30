@@ -26,7 +26,7 @@ struct DownloadRow: View {
         HStack(alignment: .center, spacing: 12) {
             thumbnail
             VStack(alignment: .leading, spacing: 4) {
-                Text(job.title).font(.body).lineLimit(1)
+                Text(job.title).font(.body).lineLimit(1).help(job.title)
                 statusLine
             }
             Spacer(minLength: 8)
@@ -143,15 +143,17 @@ struct DownloadRow: View {
             }
         case .failed:
             Text(job.errorMessage ?? String(localized: "Failed")).font(.caption).foregroundStyle(.red).lineLimit(2)
+                .help(job.errorMessage ?? "")
         case .cancelled:
             Text("Cancelled").font(.caption).foregroundStyle(.secondary)
         }
     }
 
+    /// The format is that of the file, which isn't always the one asked for.
     private var completedSubtitle: String {
-        var parts = [String(localized: "Completed")]
-        if let size = job.fileSizeBytes { parts.append(Display.bytes(size)) }
-        return parts.joined(separator: " · ")
+        let format = ((job.outputPath ?? "") as NSString).pathExtension.uppercased()
+        let parts = [format, job.fileSizeBytes.map(Display.bytes) ?? ""].filter { !$0.isEmpty }
+        return parts.isEmpty ? job.state.displayName : parts.joined(separator: " · ")
     }
 
     // MARK: Inline actions
@@ -218,6 +220,9 @@ struct DownloadRow: View {
         case .failed, .cancelled:
             Button { manager.retry(job.id) } label: { Label(String(localized: "Download again"), systemImage: "arrow.clockwise") }
             Button { copyLink() } label: { Label("Copy link", systemImage: "link") }
+            if let error = job.errorMessage {
+                Button { copy(error) } label: { Label("Copy error", systemImage: "doc.on.doc") }
+            }
             Divider()
             Button { manager.remove(job.id) } label: { Label("Remove from list", systemImage: "xmark.circle") }
             if job.outputPath != nil {
@@ -262,8 +267,10 @@ struct DownloadRow: View {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
-    private func copyLink() {
+    private func copyLink() { copy(job.sourceURL) }
+
+    private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(job.sourceURL, forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }

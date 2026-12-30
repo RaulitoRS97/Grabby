@@ -50,6 +50,9 @@ nonisolated enum ErrorMessages {
         ("http error 403",                  String(localized: "YouTube kept blocking this download (403) even after retries. Wait a moment and try again.")),
         ("unable to download webpage",      String(localized: "Couldn't connect to YouTube. Check your internet connection.")),
         ("urlopen error",                   String(localized: "Couldn't connect to YouTube. Check your internet connection.")),
+        // With the quote that opens the host: yt-dlp says the same of a playlist that it can't find.
+        ("failed to resolve '",             String(localized: "Couldn't connect to YouTube. Check your internet connection.")),
+        ("the playlist does not exist",     String(localized: "That playlist is private or doesn't exist.")),
         ("unsupported url",                 String(localized: "That URL isn't supported.")),
         ("is not a valid url",              String(localized: "That doesn't look like a valid URL.")),
         // Anchored to the actual conversion-failure message, not a bare "ffmpeg" substring — yt-dlp

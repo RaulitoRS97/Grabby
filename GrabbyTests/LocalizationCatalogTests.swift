@@ -17,10 +17,18 @@ import Testing
 
 struct LocalizationCatalogTests {
 
-    /// Counts argument-consuming printf specifiers (`%@`, `%lld`, `%02d`, `%f`…), ignoring escaped `%%`.
-    private func specifierCount(_ s: String) throws -> Int {
-        let regex = try Regex(#"%[-+ 0#]*[0-9]*(?:\.[0-9]+)?(?:hh|ll|h|l|q|L|z|t|j)?[@diouxXeEfFgGaAcspn%]"#)
-        return s.matches(of: regex).filter { !$0.0.hasSuffix("%") }.count   // drop %% (literal percent)
+    /// Which argument each printf specifier reads, and as what: `%2$@` is `[2: "@"]`. Without a number they go in
+    /// order, and an escaped `%%` reads none.
+    private func arguments(_ s: String) throws -> [Int: String] {
+        let regex = try Regex(#"%(?:([0-9]+)\$)?[-+ 0#]*[0-9]*(?:\.[0-9]+)?((?:hh|ll|h|l|q|L|z|t|j)?[@diouxXeEfFgGaAcspn%])"#)
+        var result: [Int: String] = [:], next = 1
+        for match in s.matches(of: regex) {
+            guard let type = match.output[2].substring, type != "%" else { continue }
+            let position = match.output[1].substring.flatMap { Int($0) }
+            result[position ?? next] = String(type)
+            if position == nil { next += 1 }
+        }
+        return result
     }
 
     private func catalogURL() -> URL {
@@ -37,12 +45,12 @@ struct LocalizationCatalogTests {
 
         var offenders: [String] = []
         for (key, raw) in strings {
-            let keyCount = try specifierCount(key)
+            let expected = try arguments(key)
             let locs = (raw as? [String: Any])?["localizations"] as? [String: Any] ?? [:]
             for (lang, locRaw) in locs {
                 guard let value = ((locRaw as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String
                 else { continue }
-                if try specifierCount(value) > keyCount {
+                if try arguments(value).contains(where: { expected[$0.key] != $0.value }) {
                     offenders.append("\(lang) “\(key)” → “\(value)”")
                 }
             }

@@ -27,6 +27,12 @@ struct UserNotificationNotifier: DownloadNotifying {
         await post(title: String(localized: "Download failed"), body: "\(title) — \(message)")
     }
 
+    func notifyBatchFinished(completed: Int, failed: Int) async {
+        await post(title: String(localized: "Downloads finished"),
+                   body: failed == 0 ? String(localized: "Completed: \(completed)")
+                                     : String(localized: "Completed: \(completed) · Failed: \(failed)"))
+    }
+
     func notifyQueueHeld(message: String) async {
         await post(title: String(localized: "Queue on hold"), body: message)
     }

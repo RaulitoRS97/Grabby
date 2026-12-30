@@ -64,8 +64,8 @@ Reproduced with a local live stream; in all three cases the whole recording was 
 
 ## Tests
 
-`LiveRecordingTests`; `BinaryLocatorTests.ffmpegIsToldWhereTheSystemCertificatesAre`. Sabotage: see the index in
-`CLAUDE.md`. After updating ffmpeg, record a real HTTPS stream: the tests use local ones.
+`LiveRecordingTests`; `BinaryLocatorTests.ffmpegIsToldWhereTheSystemCertificatesAre`. Sabotage: see
+`docs/pruebas.md`. After updating ffmpeg, record a real HTTPS stream: the tests use local ones.
 
 ## Code
 

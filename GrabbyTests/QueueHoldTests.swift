@@ -71,7 +71,10 @@ struct QueueHoldTests {
         #expect(jobs.filter { $0.state == .queued }.count == 5)          // spared
         await waitUntil { f.notifier.held.count == 1 }
         #expect(f.notifier.held == [ErrorMessages.botCheck])
-        #expect(f.notifier.failed.count == Self.threshold - 1)           // the last one is the hold's
+        #expect(f.notifier.failed.isEmpty && f.notifier.batches.isEmpty) // the batch hasn't ended
+        f.manager.remove(jobs.suffix(5).map(\.id))
+        await waitUntil { !f.notifier.batches.isEmpty }
+        #expect(f.notifier.batches == [[0, Self.threshold]])
     }
 
     /// A video that can't be embedded fails like a block does, while the others download fine.
@@ -117,8 +120,8 @@ struct QueueHoldTests {
         let f = try Fixture()
         for job in f.enqueue(Self.threshold) { await f.fail(job, .botCheck) }
         #expect(f.manager.hold == nil)
-        await waitUntil { f.notifier.failed.count == Self.threshold }
-        #expect(f.notifier.failed.count == Self.threshold && f.notifier.held.isEmpty)   // plain failures
+        await waitUntil { !f.notifier.batches.isEmpty }
+        #expect(f.notifier.batches == [[0, Self.threshold]] && f.notifier.held.isEmpty)   // plain failures
 
         // Nor does the count outlive it: the next list isn't stopped by its first failure.
         let next = f.enqueue(3)
@@ -135,14 +138,79 @@ struct QueueHoldTests {
         #expect(removed.manager.isActive(removed.enqueue(1)[0].id))
     }
 
-    /// The session limit is about no video in particular: stop at the first one, and keep it.
-    @Test func aSessionLimitHoldsAtOnceAndKeepsTheVideo() async throws {
+    /// The session limit and a folder that can't be written are about no video in particular: stop at the
+    /// first one, and keep it.
+    @Test(arguments: [(YTDLPError.rateLimited, ErrorMessages.rateLimited),
+                      (.destinationUnavailable, String(localized: "Grabby can't write to the downloads folder. If it's on an external disk, connect it.")),
+                      (.diskFull, String(localized: "There's no space left on the disk of the downloads folder. Free up some space."))])
+    func whatStopsEveryVideoHoldsAtOnceAndKeepsIt(error: YTDLPError, message: String) async throws {
         let f = try Fixture()
         let jobs = f.enqueue(3)
-        await f.fail(jobs[0], .rateLimited)
-        #expect(f.manager.hold == .refused(message: ErrorMessages.rateLimited))
+        await f.fail(jobs[0], error)
+        #expect(f.manager.hold == .refused(message: message))
+        await waitUntil { !f.notifier.held.isEmpty }
+        #expect(f.notifier.held == [message])
         #expect(jobs.allSatisfy { $0.state == .queued })
         #expect(f.manager.activeCount == 0)
+    }
+
+    /// Several downloads at once run into the same problem: it is told once. And losing the network afterwards doesn't
+    /// turn the hold into one that ends by itself.
+    @Test func theFirstReasonOfAHoldStays() async throws {
+        let f = try Fixture(limit: 3)
+        let jobs = f.enqueue(4)
+        await waitUntil { f.fake.inFlight == 3 }
+        for job in jobs.prefix(2) { await f.fail(job, .diskFull) }
+        await waitUntil { !f.notifier.held.isEmpty }
+        for _ in 0..<30 { await Task.yield() }                           // time for a second one
+        #expect(f.notifier.held.count == 1)
+
+        f.manager.networkChanged(isOnline: false)
+        await f.fail(jobs[2], .transientDownloadError("offline"))
+        f.manager.networkChanged(isOnline: true)
+        #expect(f.manager.hold != nil && f.manager.activeCount == 0)
+        #expect(jobs.allSatisfy { $0.state == .queued })
+    }
+
+    /// The user chose another folder: the download for the old one, first in the queue, must not keep the rest from
+    /// starting, whether they wait or run at the same time. A session limit has nothing to do with the folder.
+    @Test(arguments: [YTDLPError.destinationUnavailable, .diskFull, .rateLimited], [1, 2])
+    func aProblemWithOneFolderDoesNotStopTheOthers(error: YTDLPError, limit: Int) async throws {
+        let f = try Fixture(limit: limit)
+        let old = f.enqueue(1)[0]
+        let new = f.manager.enqueue(DownloadRequest(url: old.sourceURL, destinationDirectory: URL(fileURLWithPath: "/tmp/other")),
+                                    title: "New")
+        await f.fail(old, error)
+        if error == .rateLimited {
+            #expect(f.manager.hold != nil && old.state == .queued)
+        } else {
+            await waitUntil { f.fake.isInFlight(new.id) }
+            #expect(f.manager.hold == nil && old.state == .failed && old.errorMessage == error.errorDescription)
+        }
+    }
+
+    /// Nor do several of them: they say nothing about the network, so they don't count towards its hold.
+    @Test(arguments: [YTDLPError.destinationUnavailable, .diskFull])
+    func severalDownloadsToAnOldFolderDoNotStopTheOthersEither(error: YTDLPError) async throws {
+        let f = try Fixture()
+        let old = f.enqueue(Self.threshold)
+        let new = f.manager.enqueue(DownloadRequest(url: old[0].sourceURL, destinationDirectory: URL(fileURLWithPath: "/tmp/other")),
+                                    title: "New")
+        for job in old { await f.fail(job, error) }
+        await waitUntil { f.fake.isInFlight(new.id) }
+        #expect(f.manager.hold == nil && f.manager.isActive(new.id))
+        #expect(old.allSatisfy { $0.state == .failed })
+    }
+
+    /// One that was there before doesn't mean that the user has chosen another folder: the queue holds as usual.
+    @Test func anOlderDownloadToAnotherFolderDoesNotPreventTheHold() async throws {
+        let f = try Fixture(limit: 2)
+        let older = f.manager.enqueue(DownloadRequest(url: "https://youtu.be/dQw4w9WgXcQ",
+                                                      destinationDirectory: URL(fileURLWithPath: "/tmp/other")), title: "Older")
+        let jobs = f.enqueue(3)
+        await waitUntil { f.fake.isInFlight(older.id) }
+        await f.fail(jobs[0], .destinationUnavailable)
+        #expect(f.manager.hold != nil && jobs.allSatisfy { $0.state == .queued })
     }
 
     /// Downloads already running are left to finish.
@@ -160,7 +228,7 @@ struct QueueHoldTests {
         #expect(f.manager.activeCount == 0)                              // and nothing replaces it
     }
 
-    /// The hold speaks for YouTube's failures only.
+    /// The hold's notification isn't about it: it is told with the rest, once the queue goes on and ends.
     @Test func anotherSiteFailingDuringAHoldIsStillAnnounced() async throws {
         let f = try Fixture(limit: 2)
         let other = f.enqueue(1, url: "https://example.com/v")[0]
@@ -169,8 +237,13 @@ struct QueueHoldTests {
         await f.fail(youtube[0], .rateLimited)
         await f.failEveryAttempt(other)
         #expect(other.state == .failed)
-        await waitUntil { !f.notifier.failed.isEmpty }
-        #expect(f.notifier.failed == ["offline"])
+        f.manager.setPaused(false)
+        for job in youtube {
+            await waitUntil { f.fake.isInFlight(job.id) }
+            f.fake.complete(jobID: job.id)
+        }
+        await waitUntil { !f.notifier.batches.isEmpty }
+        #expect(f.notifier.batches == [[2, 1]])
     }
 
     /// Pausing is the way to keep a queue stopped that would otherwise continue by itself.
@@ -190,17 +263,20 @@ struct QueueHoldTests {
 
     // MARK: No network
 
-    @Test func losingTheNetworkKeepsTheQueueAndItsReturnContinues() async throws {
+    /// yt-dlp words a lost connection differently at each stage, and not always as a passing failure.
+    @Test(arguments: [YTDLPError.transientDownloadError("offline"), .downloadFailed("offline")])
+    func losingTheNetworkKeepsTheQueueAndItsReturnContinues(error: YTDLPError) async throws {
         let f = try Fixture()
         let jobs = f.enqueue(3)
         await waitUntil { f.fake.isInFlight(jobs[0].id) }
         f.manager.networkChanged(isOnline: false)
         #expect(f.manager.hold == nil)                                   // only a failure holds the queue
-        await f.fail(jobs[0], .transientDownloadError("offline"))
+        await f.fail(jobs[0], error)
         #expect(f.manager.hold == .offline)
         #expect(jobs.allSatisfy { $0.state == .queued })
         #expect(f.fake.downloadCalls == 1)                               // no pointless retries
-        #expect(f.notifier.failed.isEmpty)
+        for _ in 0..<30 { await Task.yield() }                           // let any notifier Task run
+        #expect(f.notifier.held.isEmpty && f.notifier.failed.isEmpty)    // it ends by itself: not worth telling
 
         f.manager.networkChanged(isOnline: true)
         #expect(f.manager.hold == nil)

@@ -65,3 +65,14 @@ on finish and the test fails.
 `Grabby/Services/DownloadManager.swift` (`batchJobs`/`batchResolved`, `overallFraction`,
 `batchProgress`, helpers `batchDidResolve`/`batchDidUnresolve`/`batchDidRemove`/`pruneBatchIfDrained`),
 `Grabby/ContentView.swift` (`SummaryFooter`: "X/N" counter).
+
+## Note (2026-12-30) — one notification per batch, and no bar for a live stream
+
+- Each download posted its own notification, with sound: a list of 200 songs, 200 times. Now the batch posts **one when
+  it ends**, with how many were completed and how many failed; a batch of one keeps the title of its video. Cancelled
+  downloads aren't counted, nor is one that the user ended with a stop or a pause, even if its file was saved. A live
+  recording, which can last for hours, isn't waited for: it has its own if it ends after the rest, and is counted with
+  them if it ends before. In exchange, a failure in the middle of a list is only announced at the end; what stops the
+  queue still is at once ([0024](0024-queue-holds-on-network-failures.md)).
+- While only live streams are being recorded there is no fraction, and so no bar: nobody knows how long they last, and
+  it stayed at 0%.

@@ -84,6 +84,12 @@ struct MetadataEstimationTests {
         #expect(m.estimatedVideoBytes(maxHeight: 360, preferH264: true) == 7_500_000)
     }
 
+    /// "1080p" is a name. As a localized number it reads "1,080p" in most regions. (Spain writes four digits without
+    /// a separator, so there this can't fail: run it with `-testRegion US`.)
+    @Test func aQualityIsWrittenWithoutSeparators() {
+        #expect(VideoQuality.allCases.map(\.displayName) == ["480p", "720p", "1080p", "1440p", "2160p"])
+    }
+
     // MARK: ADR-0004 — "1080p" is the shorter side, so vertical and widescreen videos keep their quality
 
     private func metadata(sizes: [(width: Int, height: Int)]) throws -> VideoMetadata {

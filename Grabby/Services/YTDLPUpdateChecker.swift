@@ -43,16 +43,17 @@ final class YTDLPUpdateChecker {
         return now.timeIntervalSince(lastCheck) >= Double(intervalDays) * 86_400
     }
 
-    /// At launch: if the weekly interval has elapsed, check GitHub in the background and record the
+    /// At launch, and when Grabby comes to the front: if the weekly interval has elapsed, check GitHub in the background and record the
     /// result so the UI can show the indicator. Best-effort — a network failure is swallowed and
-    /// leaves `lastUpdateCheck` untouched, so the next launch retries rather than waiting a week.
+    /// leaves `lastUpdateCheck` untouched, so the next launch retries rather than waiting a week. So does an
+    /// update that waits to be installed: the indicator lives in memory, and the next launch must show it again.
     func runIfDue(preferences: Preferences, now: Date = .now) async {
-        guard Self.isDue(lastCheck: preferences.lastUpdateCheck, now: now,
+        guard !updateAvailable, Self.isDue(lastCheck: preferences.lastUpdateCheck, now: now,
                          intervalDays: Constants.updateCheckIntervalDays) else { return }
         guard let status = try? await check() else { return }
         updateAvailable = status.updateAvailable
         latestVersion = status.latestVersion
-        preferences.lastUpdateCheck = now
+        if !status.updateAvailable { preferences.lastUpdateCheck = now }
     }
 
     /// Dismiss the indicator — called after a successful manual update.
@@ -62,8 +63,10 @@ final class YTDLPUpdateChecker {
 
     /// Apply the result of an on-demand check (Settings → "Buscar actualizaciones") so the toolbar
     /// indicator agrees with what the user just saw, instead of only reflecting the weekly auto-check (L12).
-    func apply(_ status: UpdateStatus) {
+    /// The next launch has to ask again, as in `runIfDue`, or the indicator wouldn't return.
+    func apply(_ status: UpdateStatus, preferences: Preferences) {
         updateAvailable = status.updateAvailable
+        if status.updateAvailable { preferences.lastUpdateCheck = nil }
         latestVersion = status.updateAvailable ? status.latestVersion : nil
     }
 }

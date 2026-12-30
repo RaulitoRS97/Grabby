@@ -35,6 +35,9 @@ nonisolated struct DownloadRequest: Sendable, Hashable {
     var downloadSubtitles: Bool
     /// Subtitle language code (e.g. "en", "es"). Used only when `downloadSubtitles` is on.
     var subtitleLanguage: String
+    /// Whether YouTube's automatic subtitles will do. Off only for the second try of a video whose automatic
+    /// ones were refused, which looks for the author's (ADR-0027).
+    var automaticSubtitles = true
     /// When set, the embedded `album` tag is forced to this literal (the playlist/channel name). Grabby
     /// downloads each list entry as a standalone video, so yt-dlp has no `%(playlist_title)s` to read —
     /// we inject the title we already know (ADR-0020). nil for standalone downloads.

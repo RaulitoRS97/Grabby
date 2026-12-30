@@ -55,6 +55,7 @@ private struct GeneralSettingsTab: View {
                     ForEach(VideoQuality.allCases) { Text($0.displayName).tag($0) }
                 }
                 Toggle("Allow 4K (AV1/VP9) by default", isOn: $preferences.defaultAllowAV1VP9)
+                if !preferences.defaultAllowAV1VP9 && preferences.defaultQuality.typicallyRequiresAV1VP9 { QualityNotice() }
                 Picker("Video container", selection: $preferences.defaultVideoContainer) {
                     ForEach(VideoContainer.allCases) { Text($0.displayName).tag($0) }
                 }
@@ -202,7 +203,7 @@ private struct UpdaterSettingsTab: View {
         do {
             let result = try await updater.checkForUpdate()
             status = result
-            updateChecker.apply(result)   // keep the toolbar indicator in sync with this manual check (L12)
+            updateChecker.apply(result, preferences: preferences)   // keep the toolbar indicator in sync with this manual check (L12)
             message = result.updateAvailable ? String(localized: "An update is available.") : String(localized: "yt-dlp is up to date.")
         } catch {
             message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

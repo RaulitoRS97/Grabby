@@ -43,10 +43,29 @@ can't be embedded, nor a block that reaches that player too.
 
 ## Tests
 
-`QueueHoldTests`. Sabotage: see the index in `CLAUDE.md`.
+`QueueHoldTests`. Sabotage: see `docs/pruebas.md`.
 
 ## Code
 
 `Grabby/Services/DownloadManager.swift` (`hold`, `countNetworkFailure`, `networkChanged`),
 `Grabby/Services/YTDLPService.swift` (`YTDLPError`), `Grabby/ContentView.swift` (`holdBanner`),
 `Grabby/Models/Constants.swift`.
+
+## Note (2026-12-30) — also when nothing can be saved
+
+A downloads folder that can't be written (its disk isn't connected, no permission) and a full disk fail every video
+too, and used to do it one by one, after downloading each until there was no room. They now hold the queue like the
+session limit: at the first one, which stays in the queue.
+
+- The folder is checked by creating the sandbox, before launching yt-dlp.
+- **A full disk is recognised by its free space** (`fullDiskBytes`) after a failure: when ffmpeg runs out of space,
+  yt-dlp only says that the conversion failed. The message counts too, because with several downloads at once the first
+  to fail gives its space back before the others are looked at. A disk that says it has 0 bytes *in all* (some network
+  ones) isn't full: it just doesn't tell.
+- **If a download added later, queued or already running, goes to another folder, it doesn't hold**: the one that
+  failed ends as such and the queue goes on. Whoever chooses another folder in Settings would otherwise find the queue
+  stopped by the old job at every Resume. In exchange, the older ones for the first folder fail too, one by one; *Retry
+  failed* brings them back. Folders are compared by path: two of the same full disk count as different.
+- The hold doesn't end by itself when the disk returns.
+- Failures are announced with the batch ([0012](0012-barra-progreso-por-lote.md)), so the hold's notification no longer
+  replaces any.

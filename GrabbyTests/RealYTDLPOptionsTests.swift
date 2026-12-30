@@ -42,6 +42,10 @@ struct RealYTDLPOptionsTests {
                     request: DownloadRequest(url: url, videoContainer: container, destinationDirectory: destination,
                                              downloadSubtitles: true, albumOverride: "A: 100%"),
                     ffmpegDirectory: destination, client: client))
+                var onlyTheAuthors = DownloadRequest(url: url, videoContainer: container, destinationDirectory: destination,
+                                                     downloadSubtitles: true)
+                onlyTheAuthors.automaticSubtitles = false
+                shapes.append(YTDLPService.downloadArguments(request: onlyTheAuthors, ffmpegDirectory: destination, client: client))
             }
         }
         for format in AudioFormat.allCases {
@@ -53,10 +57,15 @@ struct RealYTDLPOptionsTests {
         shapes.append(YTDLPGlobalOptions.arguments(rateLimitKBps: 512, removeSponsorSegments: true)
                       + YTDLPService.metadataArguments(url: url))
 
-        await withTaskGroup(of: (String, String).self) { group in
-            for shape in shapes { group.addTask { (shape.joined(separator: " "), await Self.stderr(shape)) } }
-            for await (shape, stderr) in group {
-                #expect(stderr.contains("file://"), "rejected before reaching the URL: \(stderr) — \(shape)")
+        // A few at a time: all at once, each takes so long on a busy Mac that it runs out of time.
+        for start in stride(from: 0, to: shapes.count, by: 4) {
+            await withTaskGroup(of: (String, String).self) { group in
+                for shape in shapes[start..<min(start + 4, shapes.count)] {
+                    group.addTask { (shape.joined(separator: " "), await Self.stderr(shape)) }
+                }
+                for await (shape, stderr) in group {
+                    #expect(stderr.contains("file://"), "rejected before reaching the URL: \(stderr) — \(shape)")
+                }
             }
         }
     }
@@ -74,12 +83,12 @@ struct RealYTDLPOptionsTests {
     }
 
     /// What the real yt-dlp prints about a saved video description with these sizes, without downloading it.
-    private static func answer(about sizes: [(Int, Int)], _ arguments: [String]) async throws -> String {
+    private static func answer(about sizes: [(Int, Int)], extra: String = "", _ arguments: [String]) async throws -> String {
         let formats = sizes.map { width, height in
             #"{"format_id":"\#(width)","url":"http://localhost/v","ext":"mp4","vcodec":"avc1.640028","acodec":"none","width":\#(width),"height":\#(height)}"#
         } + [#"{"format_id":"140","url":"http://localhost/a","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2"}"#]
         let info = FileManager.default.temporaryDirectory.appending(path: "grabby-info-\(UUID().uuidString).json")
-        try Data(#"{"id":"x","title":"t","extractor":"youtube","_type":"video","webpage_url":"http://localhost/v","formats":[\#(formats.joined(separator: ","))]}"#.utf8)
+        try Data(#"{"id":"x","title":"t","extractor":"youtube","_type":"video","webpage_url":"http://localhost/v",\#(extra)"formats":[\#(formats.joined(separator: ","))]}"#.utf8)
             .write(to: info)
         defer { try? FileManager.default.removeItem(at: info) }
 
@@ -110,6 +119,21 @@ struct RealYTDLPOptionsTests {
         let file = try await Self.answer(about: [(1920, 1080)], ["--print", "filename"]
             + YTDLPService.downloadArguments(request: request, ffmpegDirectory: nil))
         #expect(file == folder.path(percentEncoded: false) + "t [x].mp4")
+    }
+
+    /// Without the automatic subtitles, the author's in Latin American Spanish serve whoever asks for Spanish, and
+    /// a language that merely begins with the same letters doesn't (ADR-0027).
+    @Test(.enabled(if: BinaryLocator.standard().resolvedYTDLPURL != nil))
+    func theAuthorsSubtitlesInAnyVariantAreFound() async throws {
+        func track(_ code: String) -> String { #""\#(code)":[{"url":"http://localhost/s","ext":"vtt"}]"# }
+        var request = DownloadRequest(url: "u", destinationDirectory: FileManager.default.temporaryDirectory,
+                                      downloadSubtitles: true, subtitleLanguage: "es")
+        request.automaticSubtitles = false
+        let chosen = try await Self.answer(
+            about: [(1920, 1080)],
+            extra: #""subtitles":{\#(track("es-419")),\#(track("est"))},"automatic_captions":{\#(track("es"))},"#,
+            ["--print", "%(requested_subtitles)j"] + YTDLPService.downloadArguments(request: request, ffmpegDirectory: nil))
+        #expect(chosen.contains("es-419") && !chosen.contains("est\"") && !chosen.contains("\"es\""))
     }
 
     /// What the user gets for a quality, decided by yt-dlp itself: a vertical video used to come out at

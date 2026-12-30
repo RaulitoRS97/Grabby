@@ -34,7 +34,7 @@ downloaders.
 ## Tests
 
 No code test applies; it is covered by `notarize.sh`'s verification (`codesign --verify`, `spctl`,
-`stapler validate`).
+`stapler staple`).
 
 ## Code
 

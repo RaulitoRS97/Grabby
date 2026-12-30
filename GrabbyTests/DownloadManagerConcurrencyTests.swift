@@ -4,7 +4,7 @@
 //
 //  The full calibrated-constant pattern for `maxConcurrentDownloads`: canonical value, boundary
 //  (the cap actually caps), and dynamic binding (the manager reads the injected limit, not a
-//  hardcoded number). See CLAUDE.md test index and docs/invariantes.md (Tabla 2).
+//  hardcoded number). See docs/pruebas.md and docs/invariantes.md (Tabla 2).
 //
 
 import Foundation
@@ -46,10 +46,13 @@ final class FakeYTDLPService: YTDLPServicing {
     var stubTransientFailures = 0
     /// Total `download` calls across (re-)attempts, so a test can assert a permanent error is NOT retried.
     private(set) var downloadCalls = 0
+    /// What each of them asked for.
+    private(set) var requests: [DownloadRequest] = []
 
     func download(_ request: DownloadRequest, jobID: UUID, skipSponsorBlock: Bool) async -> AsyncThrowingStream<DownloadEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
         downloadCalls += 1
+        requests.append(request)
         if stubSponsorBlockFailure && !skipSponsorBlock {
             sponsorBlockAttempts += 1
             continuation.finish(throwing: YTDLPError.sponsorBlockUnavailable)
@@ -134,6 +137,8 @@ final class RecordingNotifier: DownloadNotifying {
     var failed: [String] = []
     func notifyCompleted(title: String) async { completed.append(title) }
     func notifyFailed(title: String, message: String) async { failed.append(message) }
+    var batches: [[Int]] = []
+    func notifyBatchFinished(completed: Int, failed: Int) async { batches.append([completed, failed]) }
     var held: [String] = []
     func notifyQueueHeld(message: String) async { held.append(message) }
 }
@@ -254,9 +259,27 @@ struct DownloadManagerConcurrencyTests {
         #expect(running.state == .cancelled)
     }
 
+    /// The user's last word is that they don't want it: a pause around it must not bring it back. yt-dlp usually ends an
+    /// interrupted run with an error of its own (T2).
+    @Test(arguments: [true, false], [true, false])
+    func aCancelWinsOverAPause(pausedFirst: Bool, exitsWithError: Bool) async throws {
+        let (manager, fake, container) = try makeManager(limit: 1)
+        _ = container
+        fake.cancelEndsTheStream = false
+        let job = enqueue(manager, count: 1)[0]
+        await waitUntil { fake.inFlight == 1 }
+        if pausedFirst { manager.setPaused(true) }
+        manager.cancel(job.id)
+        if !pausedFirst { manager.setPaused(true) }
+        fake.failStream(jobID: job.id, error: exitsWithError ? YTDLPError.downloadFailed("interrupted") : CancellationError())
+        await waitUntil { !manager.isActive(job.id) }
+        #expect(job.state == .cancelled)
+    }
+
     // MARK: V3 — a cancel that completes (file produced) does NOT post a completion notification.
 
-    @Test func cancelCompletedRaceDoesNotNotify() async throws {
+    @Test(arguments: [false, true])
+    func cancelCompletedRaceDoesNotNotify(byPausing: Bool) async throws {
         let container = try ModelContainer(for: DownloadJob.self,
                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let fake = FakeYTDLPService()
@@ -267,12 +290,12 @@ struct DownloadManagerConcurrencyTests {
                                   title: "Job")
         await waitUntil { fake.inFlight == 1 }
 
-        manager.cancel(job.id)
+        if byPausing { manager.setPaused(true) } else { manager.cancel(job.id) }
         fake.complete(jobID: job.id)            // file produced → .completed (T3)
         await waitUntil { job.state.isTerminal }
         for _ in 0..<30 { await Task.yield() }   // let any notifier Task run
         #expect(job.state == .completed)
-        #expect(notifier.completed.isEmpty)      // V3: no "complete" notification after a cancel
+        #expect(notifier.completed.isEmpty)      // V3: no "complete" notification after a cancel or a pause
     }
 
     @Test func normalCompletionNotifies() async throws {
@@ -289,6 +312,148 @@ struct DownloadManagerConcurrencyTests {
         fake.complete(jobID: job.id)             // normal completion
         await waitUntil { !notifier.completed.isEmpty }
         #expect(notifier.completed == ["Job"])
+    }
+
+    // MARK: ADR-0012 — a batch is announced once, when it ends, and not download by download.
+
+    private func makeNotified(limit: Int = 1) throws -> (DownloadManager, FakeYTDLPService, RecordingNotifier) {
+        let container = try ModelContainer(for: DownloadJob.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        Self.stores.append(container)
+        let fake = FakeYTDLPService(), notifier = RecordingNotifier()
+        fake.cancelEndsTheStream = false
+        return (DownloadManager(modelContext: container.mainContext, service: fake, notifier: notifier,
+                                concurrencyLimit: limit), fake, notifier)
+    }
+    /// Kept for the whole run, so that a download that ends after its test doesn't touch a freed store.
+    private static var stores: [ModelContainer] = []
+
+    @Test func aBatchIsAnnouncedOnceWhenItEnds() async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let jobs = enqueue(manager, count: 4)
+        for (index, job) in jobs.enumerated() {
+            await waitUntil { fake.isInFlight(job.id) }
+            #expect(notifier.batches.isEmpty)
+            if index == 1 { fake.failStream(jobID: job.id, error: YTDLPError.downloadFailed("private")) }
+            else if index == 2 { manager.cancel(job.id); fake.failStream(jobID: job.id, error: CancellationError()) }
+            else { fake.complete(jobID: job.id) }
+        }
+        await waitUntil { !notifier.batches.isEmpty }
+        #expect(notifier.batches == [[2, 1]])                   // the cancelled one isn't news
+        #expect(notifier.completed.isEmpty && notifier.failed.isEmpty)
+    }
+
+    /// Whatever ends the wait: removing the last one, or that only a recording, which can take hours, is left.
+    @Test(arguments: [true, false])
+    func theRestOfTheBatchIsAnnouncedWithoutWaiting(byRemoving: Bool) async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let jobs = enqueue(manager, count: 3)
+        for job in jobs.prefix(2) {
+            await waitUntil { fake.isInFlight(job.id) }
+            fake.complete(jobID: job.id)
+        }
+        await waitUntil { fake.isInFlight(jobs[2].id) }
+        #expect(notifier.batches.isEmpty)
+        let last = jobs[2].id
+        if byRemoving { manager.remove(last) } else { fake.emit(.recordingStarted, jobID: last) }
+        await waitUntil { !notifier.batches.isEmpty }
+        #expect(notifier.batches == [[2, 0]])
+
+        fake.complete(jobID: last)
+        await waitUntil { !manager.isActive(last) && (byRemoving || !notifier.completed.isEmpty) }
+        for _ in 0..<30 { await Task.yield() }                       // time for one that shouldn't come
+        #expect(notifier.completed.count == (byRemoving ? 0 : 1))    // the recording has its own
+    }
+
+    /// One download on its own is told by name, and a failure with its reason.
+    @Test func aFailureOnItsOwnIsAnnouncedWithItsMessage() async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let job = enqueue(manager, count: 1)[0]
+        await waitUntil { fake.isInFlight(job.id) }
+        fake.failStream(jobID: job.id, error: YTDLPError.downloadFailed("private"))
+        await waitUntil { !notifier.failed.isEmpty }
+        #expect(notifier.failed == ["private"])
+        #expect(notifier.completed.isEmpty && notifier.batches.isEmpty)
+    }
+
+    /// A recording that was already going on when the others ended: they don't wait for it either.
+    @Test func aRecordingThatBeganFirstDoesNotDelayTheRest() async throws {
+        let (manager, fake, notifier) = try makeNotified(limit: 2)
+        let jobs = enqueue(manager, count: 3)
+        await waitUntil { fake.inFlight == 2 }
+        fake.emit(.recordingStarted, jobID: jobs[0].id)
+        await waitUntil { manager.recordingSince[jobs[0].id] != nil }
+        for job in jobs.dropFirst() {
+            await waitUntil { fake.isInFlight(job.id) }
+            fake.complete(jobID: job.id)
+        }
+        await waitUntil { !notifier.batches.isEmpty }
+        #expect(notifier.batches == [[2, 0]] && manager.isActive(jobs[0].id))
+    }
+
+    /// Cancelling the one that was left ends the batch too.
+    @Test func cancellingTheLastOneAnnouncesTheRest() async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let jobs = enqueue(manager, count: 3)
+        for job in jobs.prefix(2) {
+            await waitUntil { fake.isInFlight(job.id) }
+            fake.complete(jobID: job.id)
+        }
+        await waitUntil { fake.isInFlight(jobs[2].id) }
+        manager.cancel(jobs[2].id)
+        fake.failStream(jobID: jobs[2].id, error: CancellationError())
+        await waitUntil { !notifier.batches.isEmpty }
+        #expect(notifier.batches == [[2, 0]])
+    }
+
+    /// Tried again before the batch ended, a failure is no longer one.
+    @Test func aRetriedFailureCountsOnce() async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let jobs = enqueue(manager, count: 2)
+        await waitUntil { fake.isInFlight(jobs[0].id) }
+        fake.failStream(jobID: jobs[0].id, error: YTDLPError.downloadFailed("x"))
+        await waitUntil { fake.isInFlight(jobs[1].id) }
+        manager.retry(jobs[0].id)
+        fake.complete(jobID: jobs[1].id)
+        await waitUntil { fake.isInFlight(jobs[0].id) }
+        fake.complete(jobID: jobs[0].id)
+        await waitUntil { !notifier.batches.isEmpty }
+        #expect(notifier.batches == [[2, 0]])
+    }
+
+    @Test func aRetriedFailureThatIsCancelledDoesNotCount() async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let jobs = enqueue(manager, count: 2)
+        await waitUntil { fake.isInFlight(jobs[0].id) }
+        fake.failStream(jobID: jobs[0].id, error: YTDLPError.downloadFailed("x"))
+        await waitUntil { fake.isInFlight(jobs[1].id) }
+        manager.retry(jobs[0].id)
+        manager.cancel(jobs[0].id)
+        fake.complete(jobID: jobs[1].id)
+        await waitUntil { !notifier.completed.isEmpty || !notifier.batches.isEmpty }
+        #expect(notifier.completed.count == 1 && notifier.batches.isEmpty)
+    }
+
+    // MARK: The Mac stays awake while something downloads, and only then.
+
+    @Test func theMacIsKeptAwakeWhileDownloading() async throws {
+        let container = try ModelContainer(for: DownloadJob.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        Self.stores.append(container)
+        let fake = FakeYTDLPService()
+        var changes: [Bool] = []
+        let manager = DownloadManager(modelContext: container.mainContext, service: fake, concurrencyLimit: 2,
+                                      setBusy: { changes.append($0) })
+        #expect(changes.isEmpty)
+        let jobs = enqueue(manager, count: 2)
+        await waitUntil { fake.inFlight == 2 }
+        #expect(changes == [true])                              // once, not per download
+        fake.complete(jobID: jobs[0].id)
+        await waitUntil { !manager.isActive(jobs[0].id) }
+        #expect(changes == [true])
+        manager.setPaused(true)                                 // nothing runs while paused
+        await waitUntil { manager.activeCount == 0 }
+        #expect(changes == [true, false])
     }
 
     // MARK: T2 — a cancel where yt-dlp exits non-zero is cancelled, not failed.
@@ -453,6 +618,113 @@ struct DownloadManagerConcurrencyTests {
         #expect(job.errorMessage == nil)
     }
 
+    /// yt-dlp delivers the file and only then reports that API as an error: running again would leave a second copy.
+    @Test func sponsorBlockApiFailureAfterTheFileKeepsIt() async throws {
+        let (manager, fake, container) = try makeManager(limit: 1)
+        _ = container
+        let job = enqueue(manager, count: 1)[0]
+        await waitUntil { fake.inFlight == 1 }
+        fake.emit(.producedFile(path: "/tmp/grabby/v.mp4"), jobID: job.id)
+        fake.failStream(jobID: job.id, error: YTDLPError.sponsorBlockUnavailable)
+        await waitUntil { job.state.isTerminal }
+        #expect(job.state == .completed && job.outputPath == "/tmp/grabby/v.mp4")
+        #expect(fake.downloadCalls == 1)
+    }
+
+    /// The same with any other error, like that of a subtitle whose download was cut, when the link is one video. With
+    /// the disk almost full by then, that error arrives as a full disk.
+    @Test(arguments: [YTDLPError.transientDownloadError("x"), .downloadFailed("x"), .diskFull])
+    func anErrorAfterTheVideoWasDeliveredKeepsIt(error: YTDLPError) async throws {
+        let (manager, fake, notifier) = try makeNotified()
+        let job = manager.enqueue(DownloadRequest(url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                                                  destinationDirectory: URL(fileURLWithPath: "/tmp/grabby")), title: "Job")
+        await waitUntil { fake.inFlight == 1 }
+        fake.emit(.producedFile(path: "/tmp/grabby/v.mp4"), jobID: job.id)
+        fake.failStream(jobID: job.id, error: error)
+        await waitUntil { job.state.isTerminal }
+        #expect(job.state == .completed && job.outputPath == "/tmp/grabby/v.mp4" && job.errorMessage == nil)
+        #expect(fake.downloadCalls == 1)
+        await waitUntil { !notifier.completed.isEmpty }
+        #expect(notifier.completed == ["Job"] && notifier.failed.isEmpty)
+    }
+
+    /// But a page of another site may hold several videos: one delivered says nothing about the one that failed.
+    @Test func anErrorOnAPageWithSeveralVideosIsStillAFailure() async throws {
+        let (manager, fake, container) = try makeManager(limit: 1)
+        _ = container
+        let job = enqueue(manager, count: 1)[0]
+        await waitUntil { fake.inFlight == 1 }
+        fake.emit(.producedFile(path: "/tmp/grabby/v.mp4"), jobID: job.id)
+        fake.failStream(jobID: job.id, error: YTDLPError.downloadFailed("x"))
+        await waitUntil { job.state.isTerminal }
+        #expect(job.state == .failed && job.errorMessage == "x")
+    }
+
+    // MARK: ADR-0027 — a subtitle that YouTube refuses doesn't cost the video.
+
+    /// First without the automatic ones, which are those that YouTube refuses, and then without any.
+    @Test func aRefusedSubtitleDoesNotCostTheVideo() async throws {
+        let (manager, fake, container) = try makeManager(limit: 1)
+        _ = container
+        let job = manager.enqueue(DownloadRequest(url: "https://x", destinationDirectory: URL(fileURLWithPath: "/tmp/grabby"),
+                                                  downloadSubtitles: true, subtitleLanguage: "es"), title: "Job")
+        for attempt in 1...2 {
+            await waitUntil { fake.downloadCalls == attempt && fake.inFlight == 1 }
+            fake.failStream(jobID: job.id, error: YTDLPError.subtitlesUnavailable)
+        }
+        await waitUntil { fake.downloadCalls == 3 && fake.inFlight == 1 }
+        #expect(fake.requests.map(\.downloadSubtitles) == [true, true, false])
+        #expect(fake.requests.map(\.automaticSubtitles) == [true, false, false])
+
+        fake.complete(jobID: job.id)
+        await waitUntil { job.state.isTerminal }
+        #expect(job.state == .completed)
+        #expect(job.downloadSubtitles)                // downloading it again asks for them again
+    }
+
+    private func enqueueWithSubtitles(_ manager: DownloadManager) -> DownloadJob {
+        manager.enqueue(DownloadRequest(url: "https://x", destinationDirectory: URL(fileURLWithPath: "/tmp/grabby"),
+                                        downloadSubtitles: true, subtitleLanguage: "es"), title: "Job")
+    }
+
+    /// The runs that a refused subtitle costs neither use up the automatic retries of the video nor renew them. And no
+    /// run asks again for what was refused, nor for a SponsorBlock whose API is down.
+    @Test func theRunsWithoutSubtitlesAreNotAutomaticRetries() async throws {
+        let (manager, fake, container) = try makeManager(limit: 1)
+        _ = container
+        fake.stubSponsorBlockFailure = true               // costs the first run, which isn't a retry either
+        let job = enqueueWithSubtitles(manager)
+        let blocked = YTDLPError.transientDownloadError("403")
+        let errors = [blocked, .subtitlesUnavailable, blocked, .subtitlesUnavailable]
+            + Array(repeating: blocked, count: Constants.maxAutomaticRetries - 1)
+        for (index, error) in errors.enumerated() {
+            await waitUntil { fake.downloadCalls == index + 2 && fake.inFlight == 1 }
+            #expect(fake.downloadCalls == index + 2 && job.state == .downloading)
+            fake.failStream(jobID: job.id, error: error)
+        }
+        await waitUntil { job.state.isTerminal || fake.inFlight == 1 }
+        #expect(job.state == .failed && fake.downloadCalls == errors.count + 1 && fake.sponsorBlockAttempts == 1)
+        #expect(fake.requests.prefix(5).map(\.automaticSubtitles) == [true, true, true, false, false])
+        #expect(fake.requests.dropFirst(5).allSatisfy { !$0.downloadSubtitles })
+    }
+
+    /// Until the new run reports something, its row can't go on with the "Processing…" of the previous one, left by a
+    /// subtitle that did arrive.
+    @Test(arguments: [YTDLPError.subtitlesUnavailable, .transientDownloadError("403")])
+    func aNewRunDoesNotShowTheProgressOfThePreviousOne(error: YTDLPError) async throws {
+        let (manager, fake, container) = try makeManager(limit: 1)
+        _ = container
+        let job = enqueueWithSubtitles(manager)
+        await waitUntil { fake.inFlight == 1 }
+        fake.emitProgress(jobID: job.id, status: "finished")
+        await waitUntil { manager.isPostProcessing(job.id) }
+        #expect(manager.isPostProcessing(job.id) && manager.progress(for: job.id) != nil)
+        fake.failStream(jobID: job.id, error: error)
+        await waitUntil { fake.downloadCalls == 2 && fake.inFlight == 1 }
+        #expect(fake.downloadCalls == 2)
+        #expect(!manager.isPostProcessing(job.id) && manager.progress(for: job.id) == nil)
+    }
+
     // MARK: ADR-0021 — transient (403/429/network) failures are auto-retried; permanent ones aren't.
 
     @Test func transientFailureIsAutoRetriedThenCompletes() async throws {
@@ -482,13 +754,15 @@ struct DownloadManagerConcurrencyTests {
         #expect(job.errorMessage != nil)
     }
 
-    @Test func permanentFailureIsNotRetried() async throws {
+    /// Nor is one about the subtitles when none were asked for: there is nothing left to go on without.
+    @Test(arguments: [YTDLPError.downloadFailed("This is a private video"), .subtitlesUnavailable])
+    func permanentFailureIsNotRetried(error: YTDLPError) async throws {
         let (manager, fake, container) = try makeManager(limit: 1)
         _ = container
         let job = enqueue(manager, count: 1)[0]
         await waitUntil { fake.inFlight == 1 }
 
-        fake.failStream(jobID: job.id, error: YTDLPError.downloadFailed("This is a private video"))
+        fake.failStream(jobID: job.id, error: error)
         await waitUntil { job.state == .failed }
         #expect(job.state == .failed)
         #expect(fake.downloadCalls == 1)          // a permanent error is surfaced at once, no re-run

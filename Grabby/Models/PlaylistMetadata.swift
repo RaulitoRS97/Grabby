@@ -34,7 +34,8 @@ nonisolated struct PlaylistMetadata: Decodable, Sendable {
         // count matches what actually gets queued (V2). This still keeps an entry with id==null but a
         // valid url (T6), because watchURL falls back to the id/url and videoID() then parses it.
         let failable = try container.decodeIfPresent([FailableEntry].self, forKey: .entries) ?? []
-        entries = failable.compactMap(\.entry).filter { YouTubeURL.videoID(from: $0.watchURL) != nil }
+        // Old lists also bring videos that no longer exist: each would only be one more failed download.
+        entries = failable.compactMap(\.entry).filter { YouTubeURL.videoID(from: $0.watchURL) != nil && !$0.isGone }
     }
 
     private struct FailableEntry: Decodable {
@@ -67,6 +68,10 @@ nonisolated struct PlaylistMetadata: Decodable, Sendable {
             }
             return ""
         }
+
+        /// What YouTube leaves in a list in the place of a video that was deleted or made private. It writes these
+        /// titles in English everywhere; without a duration, it can't be a video that happens to be called so.
+        var isGone: Bool { duration == nil && ["[Deleted video]", "[Private video]"].contains(title) }
 
         /// Human label for the queue row / preview: the title, else a video id — never the raw URL (V7).
         var displayName: String {

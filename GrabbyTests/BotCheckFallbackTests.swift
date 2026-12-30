@@ -220,6 +220,22 @@ struct BotCheckFallbackTests {
         #expect(fake.launches == ["standard"])
     }
 
+    /// Neither a full disk nor a refused subtitle depends on the client: the manager deals with them, and another run
+    /// would only fetch the video again.
+    @Test(arguments: [("ERROR: Conversion failed!", YTDLPError.diskFull),
+                      ("ERROR: Unable to download video subtitles for es: HTTP Error 429", .subtitlesUnavailable)])
+    func whatTheOtherClientCannotFixIsNotTriedWithIt(message: String, error: YTDLPError) async throws {
+        let fake = try FakeYTDLP(standard: Self.blocked, embedded: Self.fail(message))
+        defer { fake.cleanUp() }
+        let service = YTDLPService(locator: fake.locator, fullDiskBytes: .max)
+        let request = DownloadRequest(url: Self.video, destinationDirectory: fake.directory.appending(path: "out"))
+        for _ in 0..<2 {
+            let stream = await service.download(request, jobID: UUID(), skipSponsorBlock: false)
+            await #expect(throws: error) { try await consume(stream) }
+        }
+        #expect(fake.launches == ["standard", "embedded", "embedded"])
+    }
+
     // MARK: Classification and arguments
 
     @Test func botCheckIsRecognizedWithEitherApostropheAndBeatsTransient() {

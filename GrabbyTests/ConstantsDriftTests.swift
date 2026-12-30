@@ -37,6 +37,7 @@ struct ConstantsDriftTests {
         #expect(Constants.botCheckMemorySeconds == 1800)
         #expect(Constants.networkFailuresBeforeHold == 3)
         #expect(Constants.recordingStallSeconds == 60)
+        #expect(Constants.fullDiskBytes == 100_000_000)
     }
 
     /// Cross-checks that values referenced elsewhere stay consistent with the constants.

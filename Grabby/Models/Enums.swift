@@ -98,7 +98,8 @@ nonisolated enum VideoQuality: Int, Codable, CaseIterable, Sendable, Identifiabl
     /// Limit passed to yt-dlp's `res:N` sort key, in pixels of the shorter side.
     var maxHeight: Int { rawValue }
 
-    var displayName: String { String(localized: "\(rawValue)p") }
+    /// A name, not an amount: localized, most regions would write it as "1,080p".
+    var displayName: String { "\(rawValue)p" }
 
     /// Heights above 1080 are, in practice, only served as AV1/VP9 on YouTube — selecting them in
     /// QuickTime-compatible (H.264) mode usually falls back to a lower resolution (see ADR-0004).

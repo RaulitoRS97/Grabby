@@ -26,6 +26,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Keeps the Mac from going to sleep by itself while something downloads. The screen can still turn off, and
+/// closing the lid or choosing Sleep still work.
+private final class SleepPreventer {
+    private var activity: (any NSObjectProtocol)?
+
+    func setBusy(_ busy: Bool) {
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = busy ? ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Downloading") : nil
+    }
+}
+
 @main
 struct GrabbyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -34,6 +45,9 @@ struct GrabbyApp: App {
     @State private var preferences: Preferences
     @State private var downloadManager: DownloadManager
     @State private var updateChecker = YTDLPUpdateChecker()
+    @State private var appUpdateChecker = AppUpdateChecker()
+    /// The check in progress. Launching also activates the app, which would ask twice.
+    @State private var updateCheck: Task<Void, Never>?
 
     init() {
         let container: ModelContainer
@@ -56,7 +70,18 @@ struct GrabbyApp: App {
             service: YTDLPService(),
             notifier: UserNotificationNotifier(),
             concurrencyLimit: prefs.concurrencyLimit,
-            paused: prefs.isPaused))
+            paused: prefs.isPaused,
+            setBusy: SleepPreventer().setBusy))
+    }
+
+    /// Weekly background checks so the toolbar can flag a new Grabby or yt-dlp.
+    private func checkForUpdates() {
+        guard updateCheck == nil else { return }
+        updateCheck = Task {
+            await appUpdateChecker.runIfDue(preferences: preferences)
+            await updateChecker.runIfDue(preferences: preferences)
+            updateCheck = nil
+        }
     }
 
     var body: some Scene {
@@ -65,9 +90,11 @@ struct GrabbyApp: App {
                 .environment(downloadManager)
                 .environment(preferences)
                 .environment(updateChecker)
+                .environment(appUpdateChecker)
                 .task {
                     appDelegate.downloadManager = downloadManager
-                    await UserNotificationNotifier.requestAuthorization()
+                    // On its own: it doesn't return until the user answers, and nothing else depends on it.
+                    Task { await UserNotificationNotifier.requestAuthorization() }
                     // Install global args BEFORE resuming jobs so resumed downloads use them.
                     await downloadManager.applyGlobalArguments(YTDLPGlobalOptions.arguments(
                         rateLimitKBps: preferences.rateLimitKBps,
@@ -77,13 +104,13 @@ struct GrabbyApp: App {
                     // Watch the download folders so a file deleted/moved in Finder updates the library
                     // live; the initial scan also catches deletions made while Grabby was closed (ADR-0019).
                     downloadManager.startFileWatching()
-                    // Weekly background check so the toolbar can flag a yt-dlp update without Settings.
-                    await updateChecker.runIfDue(preferences: preferences)
+                    checkForUpdates()
                 }
                 // Belt-and-suspenders: re-scan whenever Grabby regains focus, covering anything FSEvents
                 // might miss (unmounted volume, coalescing edge) while the app was in the background.
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     downloadManager.revalidateMissingFiles()
+                    checkForUpdates()   // an app left open for weeks never launches again
                 }
         }
         .defaultSize(width: 720, height: 680)

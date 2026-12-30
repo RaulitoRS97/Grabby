@@ -54,3 +54,9 @@ don't retry → the job stays `.failed` and the test fails.
 `Grabby/Services/YTDLPService.swift` (`sponsorBlockUnavailable`, `mapDownloadError`,
 `removingSponsorBlock`, `download(skipSponsorBlock:)`), `Grabby/Services/DownloadManager.swift`
 (`run(skipSponsorBlock:)`).
+
+## Note (2026-12-30) — the file may already be there
+
+The Context says that yt-dlp aborts the entire download. That isn't always so: the current one delivers the file,
+uncut, and only then reports the failure and exits with an error. Running it again left a second copy, "(1)". So the
+retry is now only for a run that delivered nothing; otherwise that file is the result.

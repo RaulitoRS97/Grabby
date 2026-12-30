@@ -3,8 +3,8 @@
 //  GrabbyTests
 //
 //  Guardians for invariants I4 (checksum verified before activation) and I5 (downloaded file is a
-//  real executable). The verification is pure, so these run without the network. See CLAUDE.md test
-//  index and docs/invariantes.md.
+//  real executable). The verification is pure, so these run without the network. See docs/pruebas.md
+//  and docs/invariantes.md.
 //
 
 import Foundation
@@ -91,7 +91,7 @@ struct BinaryUpdaterTests {
         #expect(!FileManager.default.fileExists(atPath: destination.path))   // never activated
     }
 
-    // MARK: positive — a verified Mach-O installs with the executable bit set.
+    // MARK: positive — a verified zipapp installs with the executable bit set.
 
     @Test func installsVerifiedExecutable() throws {
         let destination = freshDestination()
@@ -124,5 +124,39 @@ struct BinaryUpdaterTests {
         #expect(FileManager.default.isExecutableFile(atPath: destination.path))
         let perms = try FileManager.default.attributesOfItem(atPath: destination.path)[.posixPermissions] as? Int
         #expect(perms == 0o755)
+    }
+
+    // MARK: the latest release, asked to GitHub by both update checks
+
+    /// Stands in for GitHub, without the network.
+    private final class FakeGitHub: URLProtocol {
+        static let answers = [
+            "https://api.github.com/repos/RaulitoRS97/Grabby/releases/latest": (200, #"{"tag_name":"v1.0.3"}"#),
+            "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest": (200, #"{"tag_name":"2026.06.10"}"#),
+            "https://api.github.com/repos/x/limited/releases/latest": (403, #"{"tag_name":"v9"}"#),
+        ]
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            let (status, body) = Self.answers[request.url!.absoluteString] ?? (200, "<html>")
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+    }
+
+    /// Grabby's notice compares its version with this tag: yt-dlp's, a date, would always look newer (ADR-0026).
+    @Test func theLatestReleaseIsTheOneOfTheRepositoryAskedFor() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeGitHub.self]
+        let none = BinaryLocator(bundleBinDirectory: nil, overrideDirectory: freshDestination(), devBinDirectory: nil)
+        let updater = BinaryUpdater(locator: none, session: URLSession(configuration: configuration))
+        #expect(try await updater.latestRelease(of: AppUpdateChecker.repository) == "v1.0.3")
+        #expect(try await updater.checkForUpdate() == UpdateStatus(latestVersion: "2026.06.10", currentVersion: nil))
+        for repository in ["x/limited", "x/page"] {        // an error page is not a version
+            await #expect(throws: UpdateError.self) { try await updater.latestRelease(of: repository) }
+        }
     }
 }

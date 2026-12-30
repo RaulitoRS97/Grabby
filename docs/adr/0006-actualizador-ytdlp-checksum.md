@@ -57,3 +57,10 @@ needed on every launch. If it can't be read, the updater's copy wins, so a futur
 packaging can't disable updates.
 **Discarded — deleting the old copy when the app is updated**: it isn't needed, and it would leave whoever
 goes back to an older Grabby without it.
+
+## Note (2026-12-30) — the indicator stays until the update is installed
+
+The stamp was also saved when the check found an update. As the indicator lives in memory, it was gone on the next
+launch and didn't return for a week. Now an update that waits leaves the stamp alone, like a failed check: each launch
+asks again. An update found from Settings clears the stamp, for the same reason. The check also runs when Grabby comes
+to the front, for whoever leaves it open for weeks.

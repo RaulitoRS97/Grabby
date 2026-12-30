@@ -57,6 +57,7 @@ struct ContentView: View {
     @Environment(DownloadManager.self) private var manager
     @Environment(Preferences.self) private var preferences
     @Environment(YTDLPUpdateChecker.self) private var updateChecker
+    @Environment(AppUpdateChecker.self) private var appUpdateChecker
     @Environment(\.openSettings) private var openSettings
     @Environment(\.scenePhase) private var scenePhase
     @State private var composer = Composer()
@@ -115,7 +116,7 @@ struct ContentView: View {
             Button {
                 NSWorkspace.shared.open(preferences.downloadDirectory)
             } label: {
-                Label(preferences.downloadDirectory.lastPathComponent, systemImage: "folder")
+                Label(preferences.downloadDirectoryName, systemImage: "folder")
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -188,7 +189,7 @@ struct ContentView: View {
                         playlistMembershipBar(playlistURL)
                         // Show the list's videos (count + first entries) before the user downloads it.
                         if let membership = composer.playlistMembership {
-                            PlaylistPreview(playlist: membership)
+                            PlaylistPreview(playlist: membership, shown: 2)
                         }
                     }
                     downloadBar
@@ -393,7 +394,7 @@ struct ContentView: View {
         Button {
             NSWorkspace.shared.open(preferences.downloadDirectory)
         } label: {
-            Label(preferences.downloadDirectory.lastPathComponent, systemImage: "folder").font(.callout)
+            Label(preferences.downloadDirectoryName, systemImage: "folder").font(.callout)
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
@@ -501,6 +502,17 @@ struct ContentView: View {
                 .tint(manager.isPaused ? .accentColor : nil)
                 .help(manager.isPaused ? String(localized: "Resume the queue")
                       : String(localized: "Pause the queue (active downloads return to it; live recordings end and are saved)"))
+            }
+        }
+        if let version = appUpdateChecker.newVersion {
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    NSWorkspace.shared.open(AppUpdateChecker.downloadPage)
+                } label: {
+                    Label("New version of Grabby", systemImage: "arrow.down.app.fill")
+                }
+                .tint(.accentColor)
+                .help("Grabby \(version) is available — open the download page")
             }
         }
         if updateChecker.updateAvailable {

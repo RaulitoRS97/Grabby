@@ -52,7 +52,7 @@ actor BinaryUpdater {
     /// The pure-Python zipapp asset (run by the embedded Python). NOT `yt-dlp_macos` (the slow
     /// PyInstaller one-file). Its SHA-256 is published in the same SHA2-256SUMS file (ADR-0015).
     static let assetName = "yt-dlp"
-    private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")!
+    private static let repository = "yt-dlp/yt-dlp"
     private static let binaryURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/\(assetName)")!
     private static let checksumsURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS")!
 
@@ -65,7 +65,7 @@ actor BinaryUpdater {
 
     /// Compare the active yt-dlp's version with the latest GitHub release.
     func checkForUpdate() async throws -> UpdateStatus {
-        let latest = try await fetchLatestVersion()
+        let latest = try await latestRelease(of: Self.repository)
         let current = await currentVersion()
         return UpdateStatus(latestVersion: latest, currentVersion: current)
     }
@@ -74,7 +74,7 @@ actor BinaryUpdater {
     /// Returns the latest version string on success.
     @discardableResult
     func performUpdate() async throws -> String {
-        let version = try await fetchLatestVersion()
+        let version = try await latestRelease(of: Self.repository)
         let (data, _) = try await get(Self.binaryURL)
         let (sumsData, _) = try await get(Self.checksumsURL)
         let sumsText = String(decoding: sumsData, as: UTF8.self)
@@ -90,8 +90,9 @@ actor BinaryUpdater {
 
     // MARK: Network
 
-    private func fetchLatestVersion() async throws -> String {
-        let (data, _) = try await get(Self.latestReleaseAPI)
+    /// The tag of the latest release of a GitHub repository.
+    func latestRelease(of repository: String) async throws -> String {
+        let (data, _) = try await get(URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!)
         struct Release: Decodable { let tag_name: String }
         do {
             return try JSONDecoder().decode(Release.self, from: data).tag_name

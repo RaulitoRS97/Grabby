@@ -58,6 +58,13 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
     /// YouTube cut the whole session off for up to an hour (too many videos). Distinct case so the
     /// manager keeps the job and stops the queue instead of failing every video in it (ADR-0024).
     case rateLimited
+    /// YouTube refused a subtitle, which yt-dlp makes fatal before even fetching the video. Distinct case so the
+    /// manager can go on without it (ADR-0027).
+    case subtitlesUnavailable
+    /// The downloads folder can't be written: its disk isn't connected, or there is no permission. Like a full
+    /// disk, it isn't about this video, so the manager stops the queue (ADR-0024).
+    case destinationUnavailable
+    case diskFull
     case downloadFailed(String)
 
     var errorDescription: String? {
@@ -78,6 +85,12 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
             return ErrorMessages.botCheck
         case .rateLimited:
             return ErrorMessages.rateLimited
+        case .subtitlesUnavailable:
+            return String(localized: "The download failed.")
+        case .destinationUnavailable:
+            return String(localized: "Grabby can't write to the downloads folder. If it's on an external disk, connect it.")
+        case .diskFull:
+            return String(localized: "There's no space left on the disk of the downloads folder. Free up some space.")
         case .transientDownloadError(let detail), .downloadFailed(let detail):
             return detail
         }
@@ -86,18 +99,19 @@ nonisolated enum YTDLPError: LocalizedError, Sendable, Equatable {
 
 nonisolated extension YTDLPError {
     /// Whether a run with a different YouTube client could turn out differently. Not for a timeout or a
-    /// missing binary, nor for the two errors the manager already re-runs by itself.
+    /// missing binary, a problem with the folder, nor for the errors the manager already re-runs by itself.
     var mayBeClientSpecific: Bool {
         switch self {
         case .botCheck, .metadataFailed, .metadataUnavailable, .downloadFailed: return true
         case .binariesMissing, .metadataTimeout, .metadataDecodingFailed, .sponsorBlockUnavailable,
-             .transientDownloadError, .rateLimited: return false
+             .transientDownloadError, .rateLimited, .subtitlesUnavailable, .destinationUnavailable,
+             .diskFull: return false
         }
     }
 
-    /// Whether losing the network mid-download can surface as this error. Wider than the transient one:
-    /// yt-dlp words a lost connection differently at each stage.
-    var mayComeFromLostNetwork: Bool {
+    /// Whether losing the network or filling the disk mid-download can surface as this error. Wider than the
+    /// transient one: yt-dlp words either of them differently at each stage.
+    var mayHaveAnotherCause: Bool {
         switch self {
         case .transientDownloadError, .downloadFailed: return true
         default: return false
@@ -110,7 +124,19 @@ nonisolated extension YTDLPError {
         switch self {
         case .botCheck, .rateLimited, .transientDownloadError: return true
         case .binariesMissing, .metadataTimeout, .metadataUnavailable, .metadataDecodingFailed,
-             .metadataFailed, .sponsorBlockUnavailable, .downloadFailed: return false
+             .metadataFailed, .sponsorBlockUnavailable, .subtitlesUnavailable, .destinationUnavailable,
+             .diskFull, .downloadFailed: return false
+        }
+    }
+
+    /// Whether it is about the folder of the download, and not about the rest of the queue if it goes elsewhere.
+    var isAboutTheFolder: Bool { self == .destinationUnavailable || self == .diskFull }
+
+    /// Whether every other video would fail too, for sure: one is enough to stop the queue (ADR-0024).
+    var stopsTheQueue: Bool {
+        switch self {
+        case .rateLimited, .destinationUnavailable, .diskFull: return true
+        default: return false
         }
     }
 }
@@ -150,15 +176,19 @@ actor YTDLPService: YTDLPServicing {
     private let recordingStall: Duration
     /// Injectable so tests can simulate the app's teardown.
     private let registry: ChildProcessRegistry
+    /// With less free space than this, a failure is put down to the disk. Injectable: tests can't fill one.
+    private let fullDiskBytes: Int
 
     init(locator: BinaryLocator = .standard(),
          botCheckMemory: Duration = .seconds(Constants.botCheckMemorySeconds),
          recordingStall: Duration = .seconds(Constants.recordingStallSeconds),
-         registry: ChildProcessRegistry = .shared) {
+         registry: ChildProcessRegistry = .shared,
+         fullDiskBytes: Int = Constants.fullDiskBytes) {
         self.locator = locator
         self.botCheckMemory = botCheckMemory
         self.recordingStall = recordingStall
         self.registry = registry
+        self.fullDiskBytes = fullDiskBytes
     }
 
     func setGlobalArguments(_ arguments: [String]) {
@@ -303,9 +333,11 @@ actor YTDLPService: YTDLPServicing {
             args += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
         }
         if request.kind == .video, request.downloadSubtitles {
-            args += ["--write-subs", "--write-auto-subs",
-                     "--sub-langs", request.subtitleLanguage,
-                     "--embed-subs", "--convert-subs", "srt"]
+            // Without the automatic ones, also the variants of the language: `es-419` for `es` (ADR-0027).
+            args += request.automaticSubtitles
+                ? ["--write-subs", "--write-auto-subs", "--sub-langs", request.subtitleLanguage]
+                : ["--write-subs", "--sub-langs", "\(request.subtitleLanguage)(-.*)?"]
+            args += ["--embed-subs", "--convert-subs", "srt"]
             // The leftover .srt needs no flag: it stays in the per-job sandbox, deleted with it (ADR-0016).
         }
 
@@ -519,7 +551,11 @@ actor YTDLPService: YTDLPServicing {
 
         // Start from an empty sandbox: leftovers of a crashed run or of the previous attempt.
         LiveRecording.clear(sandbox, savingTo: destination)
-        try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        } catch {
+            throw isFull(destination) ? YTDLPError.diskFull : .destinationUnavailable
+        }
 
         let process = ProcessLineStream(executableURL: executable, arguments: arguments,
                                         environment: locator.childEnvironment(), registry: registry)
@@ -559,7 +595,15 @@ actor YTDLPService: YTDLPServicing {
                 }
             }
         } catch let error as ProcessError {
-            failure = Self.mapDownloadError(error)
+            let mapped = Self.mapDownloadError(error)
+            // The message counts too: another download that failed an instant before may have freed its space. Not
+            // in the trace ("OSError: …") of a warning: yt-dlp keeps a cache of its own on the Mac's disk.
+            let noSpace = if case .terminated(_, let stderr) = error {
+                stderr.split(whereSeparator: \.isNewline).contains {
+                    !$0.hasPrefix("OSError") && $0.localizedCaseInsensitiveContains("no space left on device")
+                }
+            } else { false }
+            failure = mapped.mayHaveAnotherCause && (noSpace || isFull(destination)) ? YTDLPError.diskFull : mapped
         } catch {
             failure = error
         }
@@ -571,6 +615,18 @@ actor YTDLPService: YTDLPServicing {
         // A recording saved is the result, even if the page's next video was stopped or failed.
         if savedRecording { return }
         if let failure { throw failure }
+    }
+
+    private func isFull(_ folder: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: folder.path(percentEncoded: false))
+        return Self.isFull(attributes ?? [:], below: fullDiskBytes)
+    }
+
+    /// Whether a disk has no space left. false when it can't be told: some network ones say that they have 0 bytes
+    /// free, and also 0 in all.
+    nonisolated static func isFull(_ disk: [FileAttributeKey: Any], below limit: Int) -> Bool {
+        guard let free = disk[.systemFreeSize] as? Int, let size = disk[.systemSize] as? Int, size > 0 else { return false }
+        return free < limit
     }
 
     private func deliver(_ file: URL, jobID: UUID, sandbox: URL,
@@ -656,12 +712,16 @@ actor YTDLPService: YTDLPServicing {
 
     /// Translate a non-zero-exit `ProcessError` into a `YTDLPError` with a human message. The full
     /// stderr-pattern table lives in Phase 5; this is the baseline.
-    /// Map a download's non-zero exit. A SponsorBlock-API communication failure gets its own case so
-    /// the manager can retry without SponsorBlock; everything else maps to `.downloadFailed`.
+    /// Map a download's non-zero exit. What the manager or this service can do something about gets its own case
+    /// (ADR-0010, 0021, 0022, 0024, 0027); everything else maps to `.downloadFailed`.
     nonisolated static func mapDownloadError(_ error: ProcessError) -> YTDLPError {
         if case .terminated(_, let stderr) = error {
             if stderr.localizedCaseInsensitiveContains("sponsorblock api") {
                 return .sponsorBlockUnavailable
+            }
+            // Before every other test: it usually travels with a 429 that is about the subtitle alone (ADR-0027).
+            if stderr.localizedCaseInsensitiveContains("unable to download video subtitles") {
+                return .subtitlesUnavailable
             }
             // Before the transient test: a bot check often travels with a 429, and re-running the same
             // client three more times would only confirm YouTube's suspicion (ADR-0022).

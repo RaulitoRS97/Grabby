@@ -58,11 +58,22 @@ struct OutputExtrasTests {
         let request = DownloadRequest(url: "u", kind: .video, destinationDirectory: Self.tmp,
                                       downloadSubtitles: true, subtitleLanguage: "es")
         let a = args(request)
-        #expect(a.contains("--write-subs"))
+        #expect(a.contains("--write-subs") && a.contains("--write-auto-subs"))
         #expect(a.contains("--embed-subs"))
         #expect(a.contains("--sub-langs"))
         // The language travels as its own argv element right after --sub-langs.
         if let i = a.firstIndex(of: "--sub-langs") { #expect(a[a.index(after: i)] == "es") }
+    }
+
+    /// The second try: only the author's, in any variant of the language, such as es-419 for es.
+    @Test func withoutTheAutomaticOnesItAsksForEveryVariant() {
+        var request = DownloadRequest(url: "u", destinationDirectory: URL(fileURLWithPath: "/tmp"),
+                                      downloadSubtitles: true, subtitleLanguage: "es")
+        request.automaticSubtitles = false
+        let args = YTDLPService.downloadArguments(request: request, ffmpegDirectory: nil)
+        #expect(args.contains("--write-subs") && !args.contains("--write-auto-subs"))
+        #expect(args.firstIndex(of: "--sub-langs").map { args[$0 + 1] } == "es(-.*)?")
+        #expect(args.contains("--embed-subs"))        // left beside the video, they would go with the sandbox
     }
 
     @Test func audioNeverAddsSubtitleFlags() {

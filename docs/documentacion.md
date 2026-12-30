@@ -11,15 +11,18 @@ duplicated in prose. What a future reader could not infer from the code —a dec
 trade-off, a bug that motivated something, a discarded alternative— **is** recorded.
 
 Split:
-- **Current state** (what exists, where) → `CLAUDE.md`.
+- **Current state** (what exists, where) → `docs/estructura.md`; how to work here → `CLAUDE.md`.
 - **Why / trade-off / discarded alternative** → an ADR in `docs/adr/`.
 - **Security defenses and calibrated values** → `docs/invariantes.md`.
 
 ## Structure
 
 - `CLAUDE.md` (root) — central operational document, **LEAN** (target < 200 lines; beyond that the
-  agent's adherence degrades). Only the core + an index with `@` imports.
+  agent's adherence degrades). Only the core + links to the rest, **without `@`**: an import is loaded whole in every
+  session, so it is only for what is always needed (this file).
 - `docs/documentacion.md` — this file.
+- `docs/estructura.md` — the file tree.
+- `docs/pruebas.md` — the test index.
 - `docs/adr/` — one file per decision (`NNNN-slug.md`) + a `README.md` index.
 - `docs/invariantes.md` — two tables (security invariants + effective constants).
 
@@ -75,14 +78,15 @@ Apply the full pattern at least to `maxConcurrentDownloads` and `outputFilenameM
 
 Each guardian test documents an intent and is validated **by sabotage**: reverting the fix must make
 EXACTLY that test fail. A test that does not fail under sabotage protects nothing. In the test index
-(`CLAUDE.md`), narrate, for each guardian: what it pins and what sabotage makes it fail.
+(`docs/pruebas.md`), narrate, for each guardian: what it pins and what sabotage makes it fail.
 
 ## Documentation flow (before the commit, not after)
 
 After implementing and reviewing each phase, **before** committing:
 1. `git status` / `git diff` to see the changes.
 2. Map each change to its doc:
-   - new/deleted file → the file tree in `CLAUDE.md`
+   - new/deleted file → the file tree in `docs/estructura.md`
+   - new/changed guardian test → its entry in `docs/pruebas.md`
    - dependency/binary change → the stack section
    - new flag/command/script → commands
    - new defense/validation/cap → Table 1 of invariants

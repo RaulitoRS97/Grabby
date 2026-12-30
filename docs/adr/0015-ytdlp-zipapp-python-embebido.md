@@ -95,3 +95,11 @@ stale (copying resets the source timestamps), so the first yt-dlp launch rewrote
 `PYTHONPYCACHEPREFIX` to `~/Library/Caches/com.raul.Grabby/pycache`. Discarded: `PYTHONDONTWRITEBYTECODE=1`,
 which also protects the signature but recompiles on every launch (~1 s instead of ~0.5 s). Guarded by
 `BinaryLocatorTests`.
+
+## Note (2026-12-30) — only the part of Python that is used
+
+`fetch-binaries.sh` now deletes, after installing the packages, what yt-dlp never uses: pip, Tcl/Tk and IDLE, the C
+headers, the interpreter as a library and every `__pycache__` (invariant I7 puts the cache elsewhere). It goes from 95
+to 46 MB. The commands that pip leaves in `bin/` also carried the full path of the folder of whoever built the app, up
+to 1.0.2. **The rest of the standard library stays**, even what looks unused: a future yt-dlp, which users install
+without a new Grabby, may import it.

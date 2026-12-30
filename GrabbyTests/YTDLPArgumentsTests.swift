@@ -3,7 +3,7 @@
 //  GrabbyTests
 //
 //  Guardians for invariant I1 (no shell — argv-direct), the ADR-0018 readable-filenames decision
-//  (no --restrict-filenames), and the ADR-0004 format-selection logic. See CLAUDE.md test index.
+//  (no --restrict-filenames), and the ADR-0004 format-selection logic. See docs/pruebas.md.
 //
 
 import Foundation
@@ -247,6 +247,12 @@ struct YTDLPArgumentsTests {
     }
 
     // MARK: SponsorBlock graceful degrade
+
+    /// It travels with a 429, but trying the same again never helped: YouTube refuses that subtitle, not the video.
+    @Test func aRefusedSubtitleGetsItsOwnErrorCase() {
+        let refused = ProcessError.terminated(code: 1, stderr: "ERROR: Unable to download video subtitles for 'es': HTTP Error 429: Too Many Requests")
+        #expect(YTDLPService.mapDownloadError(refused) == .subtitlesUnavailable)
+    }
 
     @Test func sponsorBlockApiFailureGetsItsOwnErrorCase() {
         let sb = ProcessError.terminated(code: 1, stderr:

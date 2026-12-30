@@ -18,6 +18,7 @@ struct MetadataPreview: View {
                 Text(metadata.title)
                     .font(.headline)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)   // or it gives up its second line for lack of height
                 if let channel = metadata.channel ?? metadata.uploader {
                     Text(channel).font(.subheadline).foregroundStyle(.secondary)
                 }
